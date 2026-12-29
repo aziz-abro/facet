@@ -10,7 +10,7 @@ A small browser engine for one site: signed-in facebook.com. The logged-out page
 
 ## Evidence
 Read from 900 of the 1,197 script bundles (43 MB, 15,157 modules) that Facebook's public pages reference, 2026-12-29.
-"Seen" = read in the code. "Inferred" = expected, needs a signed-in session to confirm.
+"Seen" = read in the code. "Inferred" = expected, to be confirmed signed in.
 
 | Area | Seen in Facebook's code | Consequence |
 |---|---|---|
@@ -35,8 +35,8 @@ Read from 900 of the 1,197 script bundles (43 MB, 15,157 modules) that Facebook'
 8. **MSE**, transitions, accessibility.
 
 ## What only a signed-in session can prove
-Claude does not sign in. Stages 3-7 are tested on fixtures and public pages until the user signs in in the app.
-Facet keeps a local compatibility log (missing APIs, script errors; no page content, cookies or messages) for that round.
+Automated tests never sign in. Stages 3-7 are tested on fixtures and public pages, and confirmed by people using their own account.
+Facet keeps a local compatibility log for that (missing APIs and script errors; no page content, cookies or messages).
 
 ## Status (30 December 2026)
 Checked with `tests/run.sh --live`: all 47 pass. Memory-checked (AddressSanitizer) runs of the offline checks found no memory errors.
@@ -49,7 +49,7 @@ Checked with `tests/run.sh --live`: all 47 pass. Memory-checked (AddressSanitize
 | WebSocket, workers, shared workers, IndexedDB, locks, AES, HKDF, ECDH, ECDSA | Works on fixtures |
 | Signed-in feed, posting with a photo, reactions, comments, chat, encrypted chat between two Facets, Reels, alerts, dark mode, log out | Works on Mockbook, a made-up site in `tests/mock` that copies the shape of Facebook's traffic, not its code |
 | Signed-in feed on real Facebook | Loads and scrolls; measured by timings only, no content read |
-| Encrypted chats on real Facebook | The set-up runs and "Enter your PIN to restore your chats" shows. The PIN step itself needs the account's owner |
+| Encrypted chats on real Facebook | Work: the PIN restores them (confirmed in use, 30 December 2026) |
 | Posting, reactions, calls and alerts on real Facebook | Not tested |
 
 ## Survey of similar public sites (2026-12-29)
