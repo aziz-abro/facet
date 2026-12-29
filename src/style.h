@@ -44,8 +44,8 @@ struct BgLayer {
   Str url; std::shared_ptr<Gradient> grad;
   Length px = Length::fixed(0), py = Length::fixed(0), w, h;
   uint8_t size = 0;  // 0 explicit/auto, 1 cover, 2 contain
-  bool repX = true, repY = true;
-  bool operator==(const BgLayer& o) const { return url == o.url && (grad == o.grad || (grad && o.grad && *grad == *o.grad)) && px == o.px && py == o.py && w == o.w && h == o.h && size == o.size && repX == o.repX && repY == o.repY; }
+  bool repX = true, repY = true, fixed = false;  // fixed: laid out over the window, not the box
+  bool operator==(const BgLayer& o) const { return url == o.url && (grad == o.grad || (grad && o.grad && *grad == *o.grad)) && px == o.px && py == o.py && w == o.w && h == o.h && size == o.size && repX == o.repX && repY == o.repY && fixed == o.fixed; }
 };
 struct Shadow { float x = 0, y = 0, blur = 0, spread = 0; Color c; bool inset = false; bool operator==(const Shadow&) const = default; };
 struct TOp { enum T : uint8_t { Translate, Scale, Rotate, Matrix, Skew } t; Length x = Length::fixed(0), y = Length::fixed(0); float a = 1, b = 1, m[6] = {1, 0, 0, 1, 0, 0}; bool operator==(const TOp&) const = default; };

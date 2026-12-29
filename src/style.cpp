@@ -669,7 +669,7 @@ static void applyDecl(Style& s, const Style& parent, P p, sv v, const LengthCtx&
         for (sv w : splitSpace(part)) {
           if (contains(w, "url(") || contains(w, "gradient(")) { bgImage(w, L, c); any = true; }
           else if (contains(w, "repeat")) parseRepeat(w, L);
-          else if (w == "none" || w == "scroll" || w == "fixed" || w == "local" || w.ends_with("-box")) {}
+          else if (w == "fixed") L.fixed = true; else if (w == "none" || w == "scroll" || w == "local" || w.ends_with("-box")) {}
           else if (w == "/") slash = true;
           else if (parseColor(w, col)) s.bg = col;
           else if (size_t sl = w.find('/'); sl != sv::npos) { pos += Str(" ") + Str(w.substr(0, sl)); size = Str(w.substr(sl + 1)); slash = true; }
@@ -690,6 +690,7 @@ static void applyDecl(Style& s, const Style& parent, P p, sv v, const LengthCtx&
     case P::background_position_y: { if (parseLength(v, l, c)) layer0().py = l; break; }
     case P::background_size: if (from) { for (auto& L : s.bgLayers) { L.w = L.h = {}; L.size = 0; } break; } perLayer([&](BgLayer& L, sv t) { parseBgSize(t, L, c); }); break;
     case P::background_repeat: if (from) break; perLayer([&](BgLayer& L, sv t) { parseRepeat(t, L); }); break;
+    case P::background_attachment: if (from) { for (auto& L : s.bgLayers) L.fixed = false; break; } perLayer([&](BgLayer& L, sv t) { L.fixed = t == "fixed"; }); break;
     case P::background_clip: s.bgClipText = v == "text"; break;
     case P::box_shadow: KW(shadows) s.shadows = parseShadows(v, c); break;
     case P::transform: KW(transform) s.transform = parseTransform(v, c); break;

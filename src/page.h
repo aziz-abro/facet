@@ -27,9 +27,10 @@ struct PageClient {
   virtual void setClipboard(const Str&) {}
   virtual void pickFiles(bool multiple, const Str& accept, std::function<void(std::vector<Str>)> cb) { cb({}); }
   virtual void popupMenu(const std::vector<Str>& items, int sel, Rect at, std::function<void(int)> cb) {}
-  virtual void placeVideo(void* key, AVPlayer* p, Rect r, Fit fit, bool shown, bool front) {}  // front: in window coordinates, else in page coordinates
+  virtual void placeVideo(void* key, AVPlayer* p, Rect r, Fit fit, bool shown, int plane) {}  // r: a place on that plane, see Layout
   virtual bool hasVideoLayers() { return false; }
   virtual void fullscreen(bool) {}
+  virtual bool coast(int goes, float dy) { return false; }  // scroll the window (1) or the list (2) smoothly by so much; false: the page does it
   virtual void editingChanged() {}
   virtual bool lessMotion() { return false; }
   virtual bool steadyBars() { return true; }  // false: scrollbars fade when not in use
@@ -62,12 +63,16 @@ class Page : public DomObserver, public LayoutHost, public PaintHost {
   void resize(float w, float h, float dpr, bool dark);
   bool frame();                                           // true if another frame is wanted
   bool held() const { return held_; }                     // nothing worth showing yet: keep the previous picture
-  // What has to be drawn again since the last call: on the page (in page coordinates) and in front of it (in window coordinates). False: nothing may be shown yet.
-  struct Damage { std::vector<Rect> page, front; bool all = false; }; bool takeDamage(Damage& d);
+  // What has to be drawn again since the last call, on each plane (see Layout) and in its coordinates. False: nothing may be shown yet.
+  struct Damage { std::vector<Rect> at[4]; bool all = false; }; bool takeDamage(Damage& d);
+  int wheelGoes() const { return windowTakesWheel() ? 1 : latched_ && latch_ && layout && layout->list.box && layout->list.want == latch_ ? 2 : 0; }  // what the present gesture scrolls: 1 the window, 2 the list on its own plane, 0 something else
+  int wheelWould(float x, float y);                       // the same for a gesture that would start there: upwards, plus 4 times downwards; 0: cannot say
+  void nudge(int goes, float dy); uint32_t canvas() const;  // canvas: the colour behind the page
+  bool listBar(Rect& r, float& strength) { return layout && layout->list.box && Painter::listBar(*layout, layout->list.box, r, strength); } void listRange(float& least, float& most) const;  // how far that list can go, on its plane
   bool windowTakesWheel() const { return latched_ && !latch_ && !fullscreenEl && !(doc && doc->body() && doc->body()->style && doc->body()->style->oy == Overflow::Hidden); }  // the present gesture scrolls the window
   bool simple() const { return layout && layout->lifts.empty() && std::none_of(layout->pins.begin(), layout->pins.end(), [](auto& p) { return p.second.kind == 2; }); }  // scrolling only slides the page plane
   bool windowBar(Rect& r, float& strength) { return layout && layout->root() && Painter::windowBar(*layout, doc, r, strength); }
-  void paintPlane(CGContextRef c, float scale, bool front, Rect r); void painted() { images.evict(); }
+  void paintPlane(CGContextRef c, float scale, int plane, Rect r); void painted() { images.evict(); }
   void paint(CGContextRef c, float scale, const std::vector<Rect>& rects);
   void wake() { if (!wakeQ_) { wakeQ_ = true; client->scheduleFrame(); } }
   double navT0 = 0; void focusChanged(bool); void visibilityChanged();
@@ -82,7 +87,7 @@ class Page : public DomObserver, public LayoutHost, public PaintHost {
   bool mouseDown(float x, float y, int button, int clicks, int mods);  // false: the page shows its own context menu
   void mouseUp(float x, float y, int button, int clicks, int mods);
   void mouseLeave(); void pauseMedia();
-  void wheel(float x, float y, float dx, float dy, int mods, int phase = 0);  // phase: 0 mouse wheel, 1 fingers down, 2 fingers lifted, 3 momentum, 4 fingers just put down
+  void wheel(float x, float y, float dx, float dy, int mods, int phase = 0, float by = kNaN);  // phase: 0 mouse wheel, 1 fingers down, 2 fingers lifted, 3 momentum, 4 fingers just put down
   bool key(bool down, const Str& key, const Str& code, int keyCode, int mods, bool repeat);  // true: handled, no default
   void insertText(const Str& s, const char* type = "insertText");
   void setComposition(const Str& s); void commitComposition(const Str& s); bool composing() const { return composing_; }
@@ -146,7 +151,7 @@ class Page : public DomObserver, public LayoutHost, public PaintHost {
   std::vector<std::pair<Element*, std::shared_ptr<Res>>> deferred_; std::vector<Element*> inserted_; std::unordered_set<Element*> started_;
   std::unordered_map<Str, std::shared_ptr<Res>> res_;
   std::map<uint32_t, Timer> timers_; std::set<std::pair<double, uint32_t>> queue_; uint32_t nextTimer_ = 1; bool timerNested_ = false; CFRunLoopTimerRef clock_ = nullptr; std::deque<JSObjectRef> tasks_; bool taskQ_ = false; int loadBlockers_ = 0; bool parsed_ = false, loadFired_ = false;
-  Damage damage_; void hurt(Rect r, const Box* b); const Box* caretBox() const; void moved(); std::unordered_map<uintptr_t, Layout::Pin> pins_; float known0_ = 0, known1_ = 0; bool full_ = true, posDirty_ = false, restyled_ = false; struct Sig { Rect r; bool stuck; }; struct Seen { Rect at; Sig sig; float foot; bool met = false; }; std::unordered_map<uint64_t, Seen> seen_; std::vector<Sig> slid_; std::unordered_map<uint64_t, Sig> sigs_; std::unordered_map<Node*, bool> dirty_;  // to repaint after the next layout; true: only the box itself
+  Damage damage_; void hurt(Rect r, const Box* b); void hurtAt(Rect r, int space); void settleList(); void tryList(Element* e); bool windowRoom(float dy) const; Element* listAtEnd(Element* e) const; uint32_t listGen_ = 0, listSeen_ = 0; float klo_ = 0, khi_ = 0; std::unordered_map<Node*, float> washed_; bool vetoed_ = false; Element* over_ = nullptr; bool overQ_ = false; double calm_ = 0; Rect listSee_, listAt_; const Box* caretBox() const; void moved(); std::unordered_map<uintptr_t, Layout::Pin> pins_; float known0_ = 0, known1_ = 0; bool full_ = true, posDirty_ = false, restyled_ = false; struct Sig { Rect r; uint8_t space; }; struct Seen { Rect at; Sig sig; float foot; bool met = false; }; std::unordered_map<uint64_t, Seen> seen_; std::vector<Sig> slid_; std::unordered_map<uint64_t, Sig> sigs_; std::unordered_map<Node*, bool> dirty_;  // to repaint after the next layout; true: only the box itself
  
   struct Snap { Element* e = nullptr; Element* child = nullptr; float x0 = 0, y0 = 0; bool settled = true; int seq = 0; } snap_; Element* latch_ = nullptr; bool latched_ = false, resnap_ = false; double lastWheel_ = 0, wheelX_ = 0, wheelY_ = 0;
   void snapEnd(); Element* snapFind(Element* e, float x0, float y0, float& x, float& y, bool clampOnly); bool snapStops(Element* e);

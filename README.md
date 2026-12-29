@@ -8,6 +8,7 @@ Every other browser has to be good at the whole web. Facet only has to be good a
 
 ## Why it feels different
 - **Scrolling that doesn't wait.** Facebook's scripts keep a page busy. In Facet the page has its own thread, and the window keeps moving without it. On a real signed-in feed the picture moves 60 times a second on a 60 Hz display, with about 0.03 seconds of stutter in 8 seconds of scrolling.
+- **Chats scroll just as freely.** A chat or side list slides by itself too, even while the page is busy, and the ends give way and spring back like everything else on a Mac.
 - **Messenger included.** Your chats, with end-to-end encrypted ones restored by your PIN.
 - **Video and Reels** play through the Mac's own video hardware. Clips you can't see are paused.
 - **A real Mac app.** Home, Reels, Messages and Notifications are in the toolbar (⌘1 to ⌘4), with notifications, an unread count in the Dock, dark mode, zoom and find in page.
@@ -39,17 +40,15 @@ This is version 0.1: young, but usable.
 | **Works on the test site, less tried on Facebook** | Posting with photos, reactions, comments, notifications |
 | **Not there yet** | Voice and video calls, live and adaptive-quality video, security checks and captchas shown in a frame, full VoiceOver support |
 
-Next up: chats that scroll as freely as the feed already does.
-
 Good to know: a busy signed-in feed takes 0.8 to 1 GB of memory, nearly all of it Facebook's own scripts. Facet has not been benchmarked against other browsers yet; measurements are welcome.
 
 ## How it works
-About 8,600 lines of C++, Objective-C++ and JavaScript.
+About 8,800 lines of C++, Objective-C++ and JavaScript.
 
 | | |
 | --- | --- |
 | `src/html`, `dom`, `css`, `style`, `layout` | From Facebook's markup to boxes, with fast paths for its thousands of one-rule classes |
-| `src/paint`, `tiles` | Draws the page in squares that are kept and slid while scrolling |
+| `src/paint`, `tiles` | Draws the page in squares that are kept and slid while scrolling, with a layer of their own for chats |
 | `src/loop` | The engine's own thread, and the lock that keeps the window safe from it |
 | `src/js`, `platform`, `prelude.js` | Web APIs: events, workers, IndexedDB, WebCrypto, WebSocket and more |
 | `src/media` | Video and sound |

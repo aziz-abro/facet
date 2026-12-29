@@ -12,6 +12,9 @@ t storage 'speed check: ok' $U/store.html --wait 4500 --js "$R"
 t storage-restart 'later: ok' $U/store.html --profile $OUT/p --wait 4000 --js "location.reload();1" --wait 4500 --js "'later: ' + (results.keptKeyFrom === 'an earlier run' ? 'ok' : 'FAIL')"
 t sturdy 'many children: ok' $U/sturdy.html --size 600x500 --until "window.done" --js "$R" --js "location.reload()" --wait 1000 --expect "still here after a reload" "document.title === 'sturdy'"
 for k in 62 124; do t churn-$k "churn: ok" "$U/churn.html?$k" --size 500x500 --verify --until "window.done" --js "bad ? 'FAIL ' + bad : 'churn: ok'"; done
+# Lists that scroll by themselves (chats, side lists): random changes in and around them, between turns of the wheel.
+for k in 3 5 25 43 53; do RANDOM=$k; a=(); for ((n = 0; n < 40; n++)); do case $((RANDOM % 4)) in 0) p=120,300;; 1|2) p=840,560;; 3) p=450,400;; esac; for ((q = RANDOM % 4; q >= 0; q--)); do a+=(--wheel $p,$((RANDOM % 500 - 250))); done; a+=(--js "for(let i=$((RANDOM % 3));i>=0;i--)step();1"); ((RANDOM % 3)) || a+=(--wait 30); done
+  t lists-$k '0 stale, [1-9][0-9]+ with a list' "$U/lists.html?$k" --size 1000x700 --verify --wait 200 "${a[@]}"; done
 t endless-feed 'feed: ok' $U/feed.html --size 1000x800 --wait 400 "${scroll[@]}" --wait 500 --js "stats.posts > 60 && stats.live < 20 && stats.plays > 3 && stats.pauses >= stats.plays - 1 ? 'feed: ok' : 'FAIL ' + JSON.stringify(stats)"
 t video 'video: ok' $U/feed.html --size 1000x800 --wait 400 --js "document.querySelector('#p3').scrollIntoView();1" --wait 1800 --js "(v => !v.paused && v.currentTime > .3 ? 'video: ok' : 'FAIL ' + v.currentTime)(document.querySelector('#p3 video'))"
 t video-held-rate 'playing@0 moved' $U/feed.html --wait 300 --js "(()=>{const v=document.createElement('video');v.muted=true;v.src='clip.mp4';document.body.prepend(v);v.playbackRate=0;v.onplaying=()=>{window.L=window.L||'playing@'+v.playbackRate;v.playbackRate=1};v.play();window.V=v;return 1})()" --wait 1800 --js "L + (V.currentTime > .3 ? ' moved' : ' FAIL')"
@@ -74,10 +77,20 @@ m sealed-ada ada /messages/t/ben --expect ready "!!document.querySelector('.send
 8.35 roll 10 120 200 200
 9.8 js 'list ' + document.getElementById('box').scrollTop + ' page ' + scrollY" timeout 40 Facet.app/Contents/MacOS/Facet > $OUT/roll.log 2>&1
   if [ $(grep -cE 'moved ([4-9][0-9]|1[0-9][0-9]) times' $OUT/roll.log) -ge 2 ] && grep -q '^at 2400' $OUT/roll.log && grep -q '^list 1200 page 3000' $OUT/roll.log && ! grep -q 'wrong guesses [1-9]' $OUT/roll.log; then echo "pass  app-smooth"; else echo app-smooth >> $OUT/failed; echo "FAIL  app-smooth"; tail -5 $OUT/roll.log; fi ) & PIDS+=($!)
-( FACET_PROFILE=$OUT/roll2 FACET_ALLOW_LOCAL=1 FACET_URL=$U/chat.html FACET_SNAPSHOT=$OUT/roll2.png FACET_WAIT=6 FACET_STEPS="1.4 js globalThis.box = document.getElementById('log'); globalThis.was = box.scrollTop
+( FACET_PROFILE=$OUT/roll2 FACET_ALLOW_LOCAL=1 FACET_URL="$U/chat.html?busy" FACET_SNAPSHOT=$OUT/roll2.png FACET_WAIT=6 FACET_STEPS="1.4 js globalThis.box = document.getElementById('log'); globalThis.was = box.scrollTop
 1.5 roll -10 300
 5 js 'by ' + Math.round(was - box.scrollTop)" timeout 40 Facet.app/Contents/MacOS/Facet > $OUT/roll2.log 2>&1
-  if grep -qE 'moved ([2-9][0-9]|1[0-9][0-9]) times' $OUT/roll2.log && grep -q '^by 3000' $OUT/roll2.log; then echo "pass  app-chat"; else echo app-chat >> $OUT/failed; echo "FAIL  app-chat"; tail -5 $OUT/roll2.log; fi ) & PIDS+=($!)
+  if grep -qE 'moved ([4-9][0-9]|1[0-9][0-9]) times' $OUT/roll2.log && ! grep -q 'wrong guesses [1-9]' $OUT/roll2.log && grep -q '^by 3000' $OUT/roll2.log; then echo "pass  app-chat"; else echo app-chat >> $OUT/failed; echo "FAIL  app-chat"; tail -5 $OUT/roll2.log; fi ) & PIDS+=($!)
+# Past the ends things give way and spring back; keys and wheel clicks scroll smoothly and land exactly.
+( FACET_PROFILE=$OUT/ends FACET_ALLOW_LOCAL=1 FACET_URL=$U/chat.html FACET_SNAPSHOT=$OUT/ends.png FACET_WAIT=6 FACET_STEPS="1.5 pull -60
+1.9 pull 400
+2.1 at held
+2.2 pull 0!
+3.1 at released
+3.2 click-wheel -240
+4.0 at clicked
+4.1 js 'end ' + (l => Math.round(l.scrollHeight - l.clientHeight - l.scrollTop))(document.getElementById('log'))" timeout 40 Facet.app/Contents/MacOS/Facet > $OUT/ends.log 2>&1
+  if grep -qE '^at held: [0-9]+, off by [1-9][0-9]+$' $OUT/ends.log && grep -qE '^at released: [0-9]+, off by -?0$' $OUT/ends.log && grep -qE '^at clicked: [0-9]+, off by -?0$' $OUT/ends.log && grep -q '^end 240$' $OUT/ends.log; then echo "pass  app-ends"; else echo app-ends >> $OUT/failed; echo "FAIL  app-ends"; tail -8 $OUT/ends.log; fi ) & PIDS+=($!)
 # Real key events through the window: a code typed into a small box, a correction, Return.
 ( FACET_PROFILE=$OUT/keys FACET_ALLOW_LOCAL=1 FACET_URL=$U/bar.html FACET_SNAPSHOT=$OUT/keys.png FACET_WAIT=5 FACET_KEYS="120,120,12<3456|" FACET_STEPS="0.8 js const i = document.createElement('input'); i.id = 'pin'; i.inputMode = 'numeric'; i.maxLength = 6; i.style.cssText = 'position:fixed;left:100px;top:100px;width:200px;height:40px'; i.onkeydown = e => { if (e.key === 'Enter') globalThis.went = i.value }; document.body.append(i); 1
 4 js 'typed ' + document.getElementById('pin').value + ' ' + globalThis.went + ' ' + (document.activeElement.id)" timeout 40 Facet.app/Contents/MacOS/Facet > $OUT/keys.log 2>&1

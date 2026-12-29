@@ -48,7 +48,8 @@ struct Box {
   bool inXf = false;                // an ancestor scales or rotates
   float soft = 0;                   // how far a blur around it spreads what it draws
   uint8_t stuck = 0;                // 0 moves with the page, 1 stays put in the window, 2 stays put but lies under the page (or inside such a box)
-  uint32_t lift = 0;                // drawn with what stays put, because it covers some of it: see Layout::sortPlanes
+  uint8_t plane = 0, space = 0;     // which plane it is drawn on, and what it moves with (0 the page, 1 nothing, 2 the list): see Layout::sortPlanes
+  bool layered = false, mixed = false, rides = false; uint8_t held = 0;  // it is a layer; layers in it lie on other planes; it scrolls with the list; it sticks to an edge of the list (1: when it gets there, 2: now)
   std::vector<Box*> layers;         // stacking contexts: positioned descendants in z order
   float iw = 0, ih = 0, ratio = 0;  // replaced intrinsic size
 
@@ -80,10 +81,22 @@ class Layout {
   static Rect screenInk(const Box* b);    // where the box shows on screen
   static Rect toScreen(const Box* b, Rect r, bool self = false);
   void updatePositions();                 // cheap: after scrolling or transform changes
-  // ---- the picture has two planes: the page, which slides when the window scrolls, and what stays put in front of it
-  struct Pin { Rect page, view; uint8_t kind = 0; };  // kind: 0 moves with the page for now, 1 stays put, 2 stays put under the page, 3 moves, yet is drawn in front
-  std::unordered_map<uintptr_t, Pin> pins; std::vector<Rect> lifts; float atX = 0, atY = 0;  // the scroll position the boxes stand at
-  bool up(const Box* l) const { return l->stuck == 1 || (l->lift && l->lift == pinGen_); } bool front(const Box* b) const { for (; b; b = b->parent) if (up(b)) return true; return false; }
+  // ---- the picture has four planes: the page, which slides when the window scrolls; what stays put under the list; the contents of one list
+  // (a chat, say), which slide when that list scrolls; and what stays put in front of it all, with whatever covers the list
+  enum : uint8_t { OnPage, Under, OnList, Front };
+  struct Pin { Rect page, view, list; uint8_t kind = 0, plane = 0; };  // kind: 0 moves with the page or list for now, 1 stays put, 2 stays put under the page, 3 moves, yet is drawn in front
+  struct Lift { Rect r; uint8_t plane; };
+  std::vector<Box*> washes;  // boxes whose background stays put in the window while they move
+  std::unordered_map<uintptr_t, Pin> pins; std::vector<Lift> lifts; float atX = 0, atY = 0, dpr = 1;  // the scroll position the boxes stand at
+  struct List {  // want: the list to slide by itself, if it can; box: set while it does
+    Element* want = nullptr; Box* box = nullptr; const char* why = ""; uint32_t gen = 0; Element* on = nullptr;
+    float x = 0, y = 0, by = 0;       // window coordinates plus (x, y) are places on its plane; by: how far its contents were pushed along by things added above
+    Rect see, rim; float round = 0; uint8_t corners = 0;  // the part of the window it shows in, and rounded corners that cut it (1 top left, 2 top right, 4 bottom right, 8 bottom left)
+    std::vector<Box*> rides; size_t before = 0;  // its layers in painting order, and how many of them lie under its text
+  } list;
+  Rect toPlane(Rect r, uint8_t p) const { if (p == OnPage) { r.x += atX; r.y += atY; } else if (p == OnList) { r.x += list.x; r.y += list.y; } return r; }
+  uint8_t inside(const Box* b) const { return b == list.box ? (uint8_t)OnList : b->plane; }  // the plane of what is in it
+  void shiftList(float d) { list.by += d; list.y -= d; for (auto& [k, p] : pins) p.list.y -= d; }
   Box* root() const { return root_; }
   float docW() const { return docW_; }
   float docH() const { return docH_; }
@@ -103,7 +116,8 @@ class Layout {
   std::deque<Box> pool_; std::vector<Node*> held_;  // nodes with boxes stay alive until the next layout, even if script removes them
   Box* root_ = nullptr;
   float docW_ = 0, docH_ = 0;
-  std::vector<Box*> abs_, sticky_; uint32_t pinGen_ = 0; std::vector<Rect> cover_; void sortPlanes(); bool sortLayers(Box* c); void inked(const Box* b, bool flow, std::vector<Rect>* out, bool& hit); void note(const Box* b, uint8_t kind);
+  std::vector<Box*> abs_, sticky_; std::vector<Rect> cover_, over_; bool seen_ = false, flat_ = false; const char* bad_ = nullptr; Box* owner_ = nullptr;
+  void sortPlanes(); bool sortLayers(Box* c, bool up); const char* fitList(); void spread(Box* b, uint8_t plane, uint8_t space); void inked(const Box* b, bool flow, std::vector<Rect>* out, bool& hit, const Rect* cut = nullptr); void note(const Box* b, uint8_t kind);
   Box* make(Box::Kind k, Node* n, Style* s, Box* parent);
   void build(Element* e, Box* parent);
   void buildKids(Element* e, Box* into);

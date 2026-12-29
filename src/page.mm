@@ -138,7 +138,7 @@ void Page::setup() {
   styles->onAnimationEvent = [this](Element* e, const char* t, Atom n) { e->ref(); Str ty = t; uint64_t g = gen; auto a = alive_; soon(^{ if (*a && g == gen) hook("anim", {wrap(e), jsStr(js, ty), jsStr(js, atomStr(n))}); if (*a && g == gen) e->deref(); }); };
   styles->onRepaint = [this](Element* e, int how) { restyled_ = true; const bool whole = e->box && e->box->kind == Box::Replaced; if (how || whole) markPaint(e, how == 1 && !whole); else wake(); };
   layout = std::make_unique<Layout>(doc, this); layout->steadyBars = client->steadyBars(); layout->vw = vw; layout->vh = vh;
-  readyState = "loading"; ordinal_ = 1; sheetsPending_ = loadBlockers_ = 0; parsed_ = loadFired_ = blocked_ = observing = touched_ = failed_ = false; held_ = true; commitT_ = clockMs(); restore_ = 0; full_ = true; pins_.clear(); damage_ = {}; base_.clear(); lastTitle_.clear();
+  readyState = "loading"; ordinal_ = 1; sheetsPending_ = loadBlockers_ = 0; parsed_ = loadFired_ = blocked_ = observing = touched_ = failed_ = false; held_ = true; commitT_ = clockMs(); restore_ = 0; full_ = true; pins_.clear(); washed_.clear(); vetoed_ = false; over_ = nullptr; damage_ = {}; base_.clear(); lastTitle_.clear();
   group = JSContextGroupCreate(); js = JSGlobalContextCreateInGroup(group, nullptr);
   @autoreleasepool { FacetModules* h = [FacetModules new]; h->page = this; h->waiting = [NSMutableDictionary new]; h->inlined = [NSMutableDictionary new]; moduleHost_ = h; inlineModules_ = 0; moduleCtx_ = [JSContext contextWithJSGlobalContextRef:js]; SEL m = NSSelectorFromString(@"setModuleLoaderDelegate:"); if ([moduleCtx_ respondsToSelector:m]) ((void (*)(id, SEL, id))objc_msgSend)(moduleCtx_, m, h); }
   installBindings(this);
@@ -333,7 +333,7 @@ void Page::disconnected(Node* n) {
   if (auto* r = (WrapRec*)n->wrapper; r && r->prot) { r->prot = false; JSValueUnprotect(js, r->obj); }
   if (Element* e = n->asElement()) {
     if (e == hover_) hover_ = nullptr; if (e == down_) { down_ = nullptr; soon(^{ e->deref(); }); } if (e == capture) capture = nullptr; if (e == fullscreenEl) { fullscreenEl = doc->fullscreen = nullptr; full_ = true; client->fullscreen(false); soon([=, this, a = alive_, g = gen] { if (*a && g == gen) dispatch(doc, "fullscreenchange", true, false); }); } if (doc->focused == e) { doc->focused = nullptr; client->editingChanged(); }
-    if (e == snap_.e) snap_ = {}; if (e == snap_.child) snap_.child = nullptr; if (e == latch_) { latch_ = nullptr; latched_ = false; } scrolled_.erase(e); settling_.erase(e); if (e == barOn_) { barOn_ = nullptr; barDrag_ = false; } std::erase_if(smooth_, [&](auto& s) { return s.e == e; });
+    if (e == snap_.e) snap_ = {}; if (e == snap_.child) snap_.child = nullptr; if (e == latch_) { latch_ = nullptr; latched_ = false; } if (e == over_) over_ = nullptr; if (layout && layout->list.want == e) layout->list.want = nullptr; washed_.erase(e); scrolled_.erase(e); settling_.erase(e); if (e == barOn_) { barOn_ = nullptr; barDrag_ = false; } std::erase_if(smooth_, [&](auto& s) { return s.e == e; });
     if (sheetText.count(e) || e->tag == T::link || e->tag == T::style) { styles->removeSheet(e); sheetText.erase(e); linkSheets_.erase(e); }
     if (auto it = medias.find(e); it != medias.end()) { if (!it->second->paused) { e->ref(); auto a = alive_; uint64_t g = gen; soon(^{ if (!*a || g != gen) return; if (Media* m = media(e, false); m && !e->connected) m->pause(); if (g != gen) return; e->deref(); runInserted(); }); }  // later: its handlers must not run in the middle of a removal
       client->placeVideo(it->second.get(), nil, {}, Fit::Fill, false, false); auto a = alive_; Media* m = it->second.get(); later(dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC), ^{ if (!*a) return; auto it = medias.find(e); if (it != medias.end() && it->second.get() == m && !e->connected) m->park(); }); }
@@ -372,41 +372,59 @@ void Page::characterData(CharData* c, const Str& old) {
 
 // ---------------------------------------------------------------- frames
 void Page::hurtBox(Node* n, bool own) {  // own: only the box itself has changed, not what is in it
-  Box* b = n->box; if (!b) return; if (!own || b->kind == Box::Inline || b->br) { hurt(Layout::screenInk(b), b); return; }
+  Box* b = n->box; if (!b) return; if (!own || b->kind == Box::Inline || b->br) {
+    Rect r = Layout::screenInk(b); hurt(r, b); if (own || !layout->list.box) return;
+    for (const Box* k = layout->list.box; k; k = k->parent) if (k == b) { const Rect& s = layout->list.see; hurtAt({s.x, s.y - 3 * vh, s.w, 7 * vh}, 2); hurtAt(r, 1); break; }  // the list is in it
+    return; }
   float g = Layout::reach(*b->s) + b->soft; hurt(Layout::toScreen(b, {b->ax - g, b->ay - g, b->w + 2 * g, b->h + 2 * g}, true), b);
 }
 void Page::markPaint(Node* n, bool own) { if (!n->connected) return; if (n == doc->root() || n == doc->body()) full_ = true; hurtBox(n, own); if (auto [it, fresh] = dirty_.try_emplace(n, own); !fresh) it->second &= own; wake(); }
 static void hashIn(uint64_t& h, uint64_t v) { h = (h ^ v) * 0x9E3779B97F4A7C15ull; h ^= h >> 29; }
 // Finds what moved, came or went since the last layout, and repaints only that. Places are kept in page coordinates, so scrolling the window changes nothing.
-void Page::hurt(Rect r, const Box* b) {
-  if (r.empty() || !layout) return; if (doc->fullscreen || (b && b->stuck == 1)) { damage_.front.push_back(r); return; }
-  damage_.page.push_back({r.x + layout->atX, r.y + layout->atY, r.w, r.h}); for (const Rect& l : layout->lifts) if (l.intersects(r)) { damage_.front.push_back(r); break; }
+void Page::hurt(Rect r, const Box* b) { hurtAt(r, !layout ? 0 : doc->fullscreen ? 1 : !b ? 0 : b->space); }
+void Page::hurtAt(Rect r, int space) {  // r: where it is in the window
+  if (r.empty() || !layout) return; auto& at = damage_.at;
+  if (space == 1) { at[Layout::Front].push_back(r); if (layout->list.box) at[Layout::Under].push_back(r); return; }
+  if (space == 2) { if (layout->list.box) at[Layout::OnList].push_back(layout->toPlane(r, Layout::OnList)); return; }
+  at[Layout::OnPage].push_back(layout->toPlane(r, Layout::OnPage)); uint8_t told = 0; for (auto& l : layout->lifts) if (!(told >> l.plane & 1) && l.r.intersects(r)) { at[l.plane].push_back(r); told |= 1 << l.plane; }
 }
 // (What scrolls in front of the page is compared by both places: with something fixed in it, its outline on screen can stay the same.)
 // Boxes have new places: whatever changed planes, or stays put under the page, is drawn again where it was and where it is.
 void Page::moved() {
-  auto& now = layout->pins; auto put = [&](const Layout::Pin& p) { if (p.kind == 1 || p.kind == 3) damage_.front.push_back(p.view); else damage_.page.push_back(p.page); };
+  auto& now = layout->pins; auto& list = layout->list; auto put = [&](const Layout::Pin& p) { damage_.at[p.plane].push_back(p.plane == Layout::OnPage ? p.page : p.plane == Layout::OnList ? p.list : p.view); };
   auto same = [](const Rect& a, const Rect& b) { return std::fabs(a.x - b.x) < .01f && std::fabs(a.y - b.y) < .01f && std::fabs(a.w - b.w) < .01f && std::fabs(a.h - b.h) < .01f; };
-  for (auto& [k, p] : now) { auto it = pins_.find(k); const bool had = it != pins_.end(); if (had && it->second.kind == p.kind && (p.kind == 1 || same(it->second.page, p.page)) && ((p.kind != 1 && p.kind != 3) || same(it->second.view, p.view))) continue; if (had) put(it->second); else if (p.kind == 3) damage_.page.push_back(p.page); put(p); }
-  for (auto& [k, p] : pins_) if (!now.count(k)) { put(p); if (p.kind == 3) damage_.page.push_back(p.page); }
-  pins_ = now;
+  auto still = [&](const Layout::Pin& a, const Layout::Pin& b) { return a.kind == b.kind && a.plane == b.plane && (b.plane == Layout::OnList ? same(a.list, b.list) : (b.kind == 1 || same(a.page, b.page)) && (b.plane == Layout::OnPage || same(a.view, b.view))); };
+  for (auto& [k, p] : now) { auto it = pins_.find(k); const bool had = it != pins_.end(); if (had && still(it->second, p)) continue; if (had) put(it->second); else if (p.kind == 3) damage_.at[0].push_back(p.page); put(p); }
+  for (auto& [k, p] : pins_) if (!now.count(k)) { put(p); if (p.kind == 3) damage_.at[0].push_back(p.page); }
+  pins_ = now; if (list.want && !list.box && *list.why && !sv(list.why).starts_with("no") && list.why != sv("out of view")) log("compat", Str("a list scrolls at the page's pace: ") + list.why);
+  if (listGen_ != list.gen) {  // another list, or none: where it was and where it is, everything has changed planes
+    listGen_ = list.gen; auto redo = [&] { for (int p : {(int)Layout::OnPage, (int)Layout::Under, (int)Layout::Front}) if (Rect r = p == Layout::OnPage ? listAt_ : listSee_; !r.empty()) damage_.at[p].push_back({r.x - 1, r.y - 1, r.w + 2, r.h + 2}); }; redo(); listSee_ = list.box ? list.see : Rect{}; listAt_ = list.box ? layout->toPlane(list.see, Layout::OnPage) : Rect{}; redo();
+  } else if (list.box) { listSee_ = list.see; listAt_ = layout->toPlane(list.see, Layout::OnPage); }
+  for (Box* b : layout->washes) if (b->node) { const Rect v = b->rect(); if (v.y > 2.5f * vh || v.y + v.h < -1.5f * vh) continue; float& y = washed_.try_emplace(b->node, 1e9f).first->second; if (std::fabs(y - v.y) > vh * .02f) { y = v.y; hurt(v, b); } }  // colours that belong to the window, not to the box
+}
+// Older messages were added above, or a picture above has loaded: what the list shows was pushed along, not changed. Its plane is moved instead, and nothing has to be drawn again.
+void Page::settleList() {
+  auto& list = layout->list; if (!list.box || list.gen != listSeen_ || seen_.empty()) return; std::unordered_map<int, int> by; int all = 0; const float y0 = list.see.y + list.y, y1 = y0 + list.see.h;
+  for (const Box& b : layout->boxes()) { if (b.space != 2 || !b.node || b.pseudo || b.kind == Box::Text || b.kind == Box::Inline) continue; uint64_t h = 1; hashIn(h, (uint64_t)b.node); hashIn(h, 2); hashIn(h, 0); auto it = seen_.find(h); if (it == seen_.end()) continue; const Rect& was = it->second.at; const float y = b.ay + list.y; if (std::min(was.y + was.h, y + b.h) < y0 - vh || std::max(was.y, y) > y1 + vh) continue; all++; by[(int)std::lround((y - was.y) * dpr)]++; }
+  int best = 0, n = 0; for (auto& [d, k] : by) if (k > n) best = d, n = k; if (best && n > 2 && n * 2 > all) layout->shiftList(best / dpr);
 }
 void Page::diffLayout(bool quiet) {
-  std::unordered_map<uint64_t, Sig> now; now.reserve(sigs_.size() + 64); int changes = 0; const float sx = layout->scrollX, sy = layout->scrollY; const Rect view{0, 0, vw, vh}, near{-vw, -2 * vh, 3 * vw, 5 * vh};
+  std::unordered_map<uint64_t, Sig> now; now.reserve(sigs_.size() + 64); int changes = 0; const float sx = layout->scrollX, sy = layout->scrollY; const Rect view{0, 0, vw, vh}, near{-vw, -2 * vh, 3 * vw, 5 * vh}; const auto& list = layout->list; const float OX[3] = {sx, 0, list.x}, OY[3] = {sy, 0, list.y};
   auto slid = std::move(slid_); slid_.clear(); std::vector<bool> told(slid.size());
   auto push = [&](const Sig& s) { if (quiet) return;
-    for (size_t i = 0; i < slid.size(); i++) if (const Rect &r = slid[i].r, &q = s.r; slid[i].stuck == s.stuck && q.x >= r.x && q.y >= r.y && q.x + q.w <= r.x + r.w && q.y + q.h <= r.y + r.h) { if (told[i]) return; told[i] = true; if (s.stuck) damage_.front.push_back(r); else hurt({r.x - sx, r.y - sy, r.w, r.h}, nullptr); return; }  // a list that has scrolled: everything in it has moved
-    if (s.stuck) { if (s.r.intersects(view)) { damage_.front.push_back(s.r); changes++; } } else { hurt({s.r.x - sx, s.r.y - sy, s.r.w, s.r.h}, nullptr); changes++; } };
+    for (size_t i = 0; i < slid.size(); i++) if (const Rect &r = slid[i].r, &q = s.r; slid[i].space == s.space && q.x >= r.x && q.y >= r.y && q.x + q.w <= r.x + r.w && q.y + q.h <= r.y + r.h) { if (told[i]) return; told[i] = true; hurtAt({r.x - OX[s.space], r.y - OY[s.space], r.w, r.h}, s.space); return; }  // a list that has scrolled: everything in it has moved
+    if (s.space == 1 && !s.r.intersects(view)) return; hurtAt({s.r.x - OX[s.space], s.r.y - OY[s.space], s.r.w, s.r.h}, s.space); changes++; };
   // Nothing is known about places far from where the last look was taken.
-  const float y0 = sy + near.y, y1 = y0 + near.h; if (!quiet && (!sigs_.empty() || !seen_.empty())) { if (y0 < known0_) damage_.page.push_back({sx - vw, y0, 3 * vw, std::min(y1, known0_) - y0}); if (y1 > known1_) { float a = std::max(y0, known1_); damage_.page.push_back({sx - vw, a, 3 * vw, y1 - a}); } } known0_ = y0; known1_ = y1;
-  float soft = 0; auto add = [&](uint64_t h, Rect r, bool stuck) { if (soft) r = {r.x - soft, r.y - soft, r.w + 2 * soft, r.h + 2 * soft}; Sig s{stuck ? r : Rect{r.x + sx, r.y + sy, r.w, r.h}, stuck}; now.emplace(h, s); if (!sigs_.count(h)) push(s); };
+  const float y0 = sy + near.y, y1 = y0 + near.h; if (!quiet && (!sigs_.empty() || !seen_.empty())) { if (y0 < known0_) damage_.at[0].push_back({sx - vw, y0, 3 * vw, std::min(y1, known0_) - y0}); if (y1 > known1_) { float a = std::max(y0, known1_); damage_.at[0].push_back({sx - vw, a, 3 * vw, y1 - a}); } } known0_ = y0; known1_ = y1;
+  if (list.box) { const float a = near.y + list.y, b = a + near.h, x = list.see.x + list.x - 1, w = list.see.w + 2; if (!quiet && listSeen_ == list.gen) { if (a < klo_) damage_.at[Layout::OnList].push_back({x, a, w, std::min(b, klo_) - a}); if (b > khi_) damage_.at[Layout::OnList].push_back({x, std::max(a, khi_), w, b - std::max(a, khi_)}); } klo_ = a; khi_ = b; } listSeen_ = list.gen;
+  float soft = 0; auto add = [&](uint64_t h, Rect r, uint8_t space) { if (soft) r = {r.x - soft, r.y - soft, r.w + 2 * soft, r.h + 2 * soft}; Sig s{{r.x + OX[space], r.y + OY[space], r.w, r.h}, space}; now.emplace(h, s); if (!sigs_.count(h)) push(s); };
   auto at = [](uint64_t& h, float v) { hashIn(h, (uint64_t)std::llround(v * 8)); };
   auto blank = [&](const Box& b) { const Style& s = *b.s; const Element* e = b.el(); return b.kind != Box::Replaced && b.pseudo != 3 && !s.bg.a() && s.bgLayers.empty() && s.shadows.empty() && !s.outlineS && !s.clips() && !s.masked() && !s.clipShape && s.clipPathUrl.empty() && s.filter.empty() && !s.backdrop && b.edgeW() + b.edgeH() - b.p[0] - b.p[1] - b.p[2] - b.p[3] <= 0 && !(e && (e->isTextControl() || e->tag == T::input || e->tag == T::select)); };
   // How far up from its lower edge a box looks different when that edge moves; below 0: all of it may.
   auto foot = [&](const Box& b, bool plain) { const Style& s = *b.s; if (!plain || b.kind == Box::Replaced || !s.bgLayers.empty() || s.masked() || s.clipShape || !s.clipPathUrl.empty() || !s.filter.empty() || s.backdrop || b.soft) return -1.f; float g = 0; for (auto& r : s.radius) { if (r.k != Length::Fixed || r.pct) return -1.f; g = std::max(g, r.px); } for (auto& k : s.shadows) if (k.inset) return -1.f; return g + Layout::reach(s) + s.border(2) + 1; };
   std::unordered_map<uint64_t, Seen> seen; seen.reserve(seen_.size() + 64);
   for (const Box& b : layout->boxes()) {
-    const Box* cut = b.clip && b.clip != layout->root() ? b.clip : nullptr; soft = b.soft; const bool st = b.stuck == 1; const float ox = st ? 0 : sx, oy = st ? 0 : sy; auto head = [&](uint64_t h, const void* n) { hashIn(h, (uint64_t)n); hashIn(h, st); return h; };
+    const Box* cut = b.clip && b.clip != layout->root() && !(b.space == 2 && b.clip == list.box) ? b.clip : nullptr; soft = b.soft; uint8_t st = b.space; float ox = OX[st], oy = OY[st]; auto head = [&](uint64_t h, const void* n) { hashIn(h, (uint64_t)n); hashIn(h, st); return h; };
     Rect r = b.rect(); float xm[6]; bool xf = b.inXf || Layout::xform(&b, xm);
     if (b.kind != Box::Text && b.kind != Box::Inline) { Rect k = r; if (float g = Layout::reach(*b.s)) k = {r.x - g, r.y - g, r.w + 2 * g, r.h + 2 * g}; if (xf) k = Layout::toScreen(&b, k, true); else if (cut) k = k.inter(cut->padRect()); if (!k.empty() && k.intersects(near) && !blank(b)) {
         if (b.soft) k = {k.x - b.soft, k.y - b.soft, k.w + 2 * b.soft, k.h + 2 * b.soft}; uint64_t h = head(1, b.node); hashIn(h, b.pseudo); const Seen q{{r.x + ox, r.y + oy, r.w, r.h}, {{k.x + ox, k.y + oy, k.w, k.h}, st}, foot(b, !xf)}; auto it = seen_.find(h); seen.emplace(h, q); if (it == seen_.end()) push(q.sig);
@@ -414,9 +432,10 @@ void Page::diffLayout(bool quiet) {
           else if (top && p.foot >= 0 && q.foot >= 0) { Rect u = p.sig.r; u.unite(q.sig.r); float from = std::min(p.at.y + p.at.h, q.at.y + q.at.h) - std::max(p.foot, q.foot); if (from > u.y) { u.h -= from - u.y; u.y = from; } if (u.h > 0) push({u, st}); }
           else { push(p.sig); push(q.sig); } }
       } }
-    if (b.scroller() && b.ch > b.padRect().h + 1) { Rect p = b.padRect(), k{p.x + p.w - 14, p.y, 14, p.h}; if (xf) k = Layout::toScreen(&b, k, true); if (k.intersects(near)) { uint64_t h = head(3, b.node); at(h, b.ch); at(h, b.el()->scrollY); at(h, p.h); add(h, k, st); } }  // the scrollbar
+    if (b.scroller() && b.ch > b.padRect().h + 1 && &b != list.box) { Rect p = b.padRect(), k{p.x + p.w - 14, p.y, 14, p.h}; if (xf) k = Layout::toScreen(&b, k, true); if (k.intersects(near)) { uint64_t h = head(3, b.node); at(h, b.ch); at(h, b.el()->scrollY); at(h, p.h); add(h, k, st); } }  // the scrollbar
+    if (&b == list.box) st = 2, ox = OX[2], oy = OY[2];
     for (auto& f : b.frags) { if (f.k == Frag::Atomic) continue; soft = std::max(b.soft, f.box->soft); const float g = 2 + (f.k == Frag::BoxRect ? Layout::reach(*f.box->s) : 0); Rect q{b.ax + f.x - g, b.ay + f.y - g, f.w + 2 * g + (sel_.text.empty() ? 0 : f.box->s->fontSize), f.h + 2 * g};  // a selection shows one space more than the text
-      if (xf) q = Layout::toScreen(&b, q, true); uint64_t h = head(2, f.box->node); hashIn(h, (uint64_t)f.s.get()); if (f.k == Frag::Text) { uint64_t lines = 0; for (const Box* p = f.box; p; p = p->parent) { lines |= p->s->underline | p->s->lineThrough << 1; if (p->kind == Box::Block) break; } hashIn(h, lines); hashIn(h, f.box->parent ? (uint64_t)f.box->parent->node : 0); } at(h, q.x + ox); at(h, q.y + oy); at(h, q.w); at(h, q.h); if (!xf) for (const Box* c : {cut, b.s->clips() && &b != layout->root() ? &b : nullptr}) if (c) q = q.inter(c->padRect()); if (q.empty() || !q.intersects(near)) continue; add(h, q, st); }
+      if (xf) q = Layout::toScreen(&b, q, true); uint64_t h = head(2, f.box->node); hashIn(h, (uint64_t)f.s.get()); if (f.k == Frag::Text) { uint64_t lines = 0; for (const Box* p = f.box; p; p = p->parent) { lines |= p->s->underline | p->s->lineThrough << 1; if (p->kind == Box::Block) break; } hashIn(h, lines); hashIn(h, f.box->parent ? (uint64_t)f.box->parent->node : 0); } at(h, q.x + ox); at(h, q.y + oy); at(h, q.w); at(h, q.h); if (!xf) for (const Box* c : {cut, b.s->clips() && &b != layout->root() && &b != list.box ? &b : nullptr}) if (c) q = q.inter(c->padRect()); if (q.empty() || !q.intersects(near)) continue; add(h, q, st); }
   }
   soft = 0;
   for (auto& [h, s] : sigs_) if (!now.count(h)) push(s);
@@ -428,13 +447,13 @@ void Page::flush() {
   if (doc->needsStyle) { if (styles->restyle(doc, clockMs())) doc->needsLayout = true; }
   if (doc->needsLayout) {
     restyled_ = false; laidOut_ = geom_ = true;
-    doc->needsLayout = false; float before = layout->scrollY; layout->run(vw, vh);
+    doc->needsLayout = false; layout->dpr = dpr; float before = layout->scrollY; layout->run(vw, vh);
     if (restore_ > 0) { if (clockMs() < restoreBy_) layout->scrollY = std::min(restore_, layout->maxScrollY()); if (clockMs() >= restoreBy_ || layout->scrollY >= restore_ - 1) restore_ = 0; }
     layout->scrollY = std::clamp(layout->scrollY, 0.f, layout->maxScrollY()); if (layout->scrollY != before) winScrolled_ = true;
-    layout->updatePositions(); posDirty_ = false; moved(); diffLayout();
+    layout->updatePositions(); posDirty_ = false; settleList(); moved(); diffLayout();
     if (hover_) wake();
     if (resnap_) { resnap_ = false; if (Element *e = snap_.e, *c = snap_.child; e && c && snap_.settled && e->box && c->box && e->box->scroller()) { bool v = e->box->s->snapAxis & 2; Rect p = e->box->padRect(); float d = v ? c->box->ay - p.y : c->box->ax - p.x; if (c->box->s->snapAlign == 1) scrollTo(e, e->scrollX + (v ? 0 : d), e->scrollY + (v ? d : 0), false); } }
-  } else if (restyled_ || posDirty_) { laidOut_ |= posDirty_; geom_ = true; if (restyled_) layout->refreshStyles(); restyled_ = false; posDirty_ = false; layout->updatePositions(); moved(); if (slid_.empty() && !sigs_.empty() && std::fabs(layout->scrollY - 2 * vh - known0_) > vh * .6f) diffLayout(true); }
+  } else if (restyled_ || posDirty_) { laidOut_ |= posDirty_; geom_ = true; if (restyled_) layout->refreshStyles(); restyled_ = false; posDirty_ = false; layout->dpr = dpr; layout->updatePositions(); moved(); if (sigs_.empty() && seen_.empty()) return; if (layout->list.gen != listSeen_ || (slid_.empty() && (std::fabs(layout->scrollY - 2 * vh - known0_) > vh * .6f || (layout->list.box && std::fabs(layout->list.y - 2 * vh - klo_) > vh * .6f)))) diffLayout(true); }
 }
 bool Page::frame() {
   wakeQ_ = false; if (!doc || modal_) return false; drainFinalizers(group); double now = clockMs(); uint64_t g = gen; bool more = false;
@@ -454,7 +473,7 @@ bool Page::frame() {
   for (auto [n, own] : dirty_) hurtBox(n, own); dirty_.clear();
   std::vector<Element*> open; for (auto& [e, m] : medias) { bool vis = e->connected && e->box && e->tag == T::video; Rect r; if (vis) { r = e->box->rect(); r = {r.x + e->box->innerX(), r.y + e->box->innerY(), r.w - e->box->edgeW(), r.h - e->box->edgeH()}; vis = r.intersects({0, 0, vw, vh}) && e->style && e->style->visible; }
     m->shown = vis; m->rest(); if ((m->lazy || (m->parked && m->started)) && !m->far(1.5f)) open.push_back(e); else if (e->connected && m->player && m->paused && m->far(3)) m->park();
-    static const Atom kAuto = intern("autoplay"); if (vis && !m->autoDone && m->paused && m->ready >= 1 && e->hasAttr(kAuto)) { m->autoDone = true; auto a = alive_; uint64_t g = gen; Element* el = e; el->ref(); soon(^{ if (!*a || g != gen) return; if (Media* q = media(el, false); q && q->paused && !q->ended) q->play(nullptr); el->deref(); }); } const bool fr = fullscreenEl || (e->box && layout->front(e->box)); if (!fr) { r.x += layout->atX; r.y += layout->atY; } client->placeVideo(m.get(), m->started ? m->player : nil, r, e->style ? e->style->fit : Fit::Contain, vis && m->started, fr); }
+    static const Atom kAuto = intern("autoplay"); if (vis && !m->autoDone && m->paused && m->ready >= 1 && e->hasAttr(kAuto)) { m->autoDone = true; auto a = alive_; uint64_t g = gen; Element* el = e; el->ref(); soon(^{ if (!*a || g != gen) return; if (Media* q = media(el, false); q && q->paused && !q->ended) q->play(nullptr); el->deref(); }); } const int fr = fullscreenEl ? (int)Layout::Front : e->box ? e->box->plane : 0; r = layout->toPlane(r, fr); client->placeVideo(m.get(), m->started ? m->player : nil, r, e->style ? e->style->fit : Fit::Contain, vis && m->started, fr); }
   for (Element* e : open) if (Media* m = media(e, false)) { m->ensure(); if (g != gen) return true; } if (!open.empty()) mediaTick();
   if (dragScroll()) more = true; if (g != gen) return true;
   if (Str t = title(); t != lastTitle_ && !(t.empty() && loading_)) { lastTitle_ = t; client->titleChanged(t); }
@@ -463,10 +482,13 @@ bool Page::frame() {
 bool Page::takeDamage(Damage& d) {
   if (held_) return false; d = std::move(damage_); damage_ = {}; d.all = full_; full_ = false; return true;
 }
-void Page::paintPlane(CGContextRef c, float scale, bool front, Rect r) {
-  if (!layout || !layout->root()) { if (!front) paint(c, scale, {r}); return; }
-  const float x = front ? 0 : layout->atX, y = front ? 0 : layout->atY; CGContextTranslateCTM(c, x, y); sel_.caretOn = caretOn_ && client->focused(); images.still = styles->still;
-  Painter(c, scale, *layout, images, *this, doc).paint({r.x - x, r.y - y, r.w, r.h}, &sel_, front ? Painter::Pass::Front : Painter::Pass::Page);
+void Page::paintPlane(CGContextRef c, float scale, int plane, Rect r) {
+  if (!layout || !layout->root()) { if (!plane) paint(c, scale, {r}); return; }
+  const Rect o = layout->toPlane({}, plane); CGContextTranslateCTM(c, o.x, o.y); sel_.caretOn = caretOn_ && client->focused(); images.still = styles->still;
+  Painter(c, scale, *layout, images, *this, doc).paint({r.x - o.x, r.y - o.y, r.w, r.h}, &sel_, (Painter::Pass)plane);
+}
+void Page::listRange(float& least, float& most) const {
+  least = most = 0; const Box* b = layout ? layout->list.box : nullptr; if (!b) return; const float r = std::max(0.f, b->ch - b->padRect().h), k = layout->list.y - b->el()->scrollY; const bool up = b->s->column && b->s->reverse; least = k - (up ? r : 0); most = k + (up ? 0 : r);
 }
 void Page::paint(CGContextRef c, float scale, const std::vector<Rect>& rects) { if (!layout || !layout->root()) { float k = dark ? .11f : 1; CGContextSetRGBFillColor(c, k, k, k, 1); for (auto& r : rects) CGContextFillRect(c, CGRectMake(r.x, r.y, r.w, r.h)); return; } sel_.caretOn = caretOn_ && client->focused(); Painter p(c, scale, *layout, images, *this, doc); images.still = styles->still; for (auto& r : rects) p.paint(r, &sel_); images.evict(); }
 void Page::resize(float w, float h, float d, bool dk) { if (w == vw && h == vh && d == dpr && dk == dark && doc && styles->still == client->lessMotion()) return; vw = w; vh = h; dpr = d; dark = dk; full_ = true; if (!doc) return; resnap_ = true; styles->still = client->lessMotion(); styles->setEnv({w, h, dk, d, styles->still}); layout->vw = w; layout->vh = h; doc->needsStyle = doc->needsLayout = true; hook("resized", {}); wake(); }
@@ -568,7 +590,7 @@ void Page::scrollTo(Element* e, float x, float y, bool smooth) {
   if (!b || !b->scroller()) return; Rect p = b->padRect(); float mxX = std::max(0.f, b->cw - p.w), mxY = std::max(0.f, b->ch - p.h);
   x = b->rtl ? std::clamp(x, -mxX, 0.f) : std::clamp(x, 0.f, mxX); y = e->style && e->style->column && e->style->reverse ? std::clamp(y, -mxY, 0.f) : std::clamp(y, 0.f, mxY); y = std::round(y * dpr) / dpr; x = std::round(x * dpr) / dpr;
   if (smooth && !styles->still) { if (snap_.e == e) snap_.settled = true; std::erase_if(smooth_, [&](auto& s) { return s.e == e; }); smooth_.push_back({e, e->scrollX, e->scrollY, x, y, clockMs()}); wake(); return; }
-  if (x == e->scrollX && y == e->scrollY) return; e->scrollX = x; e->scrollY = y; posDirty_ = true; scrolled_.insert(e); { Rect k = Layout::toScreen(b, p, true); hurt(k, b); if (b->stuck != 1) { k.x += layout->atX; k.y += layout->atY; } slid_.push_back({k, b->stuck == 1}); } showBar(e); wake();
+  if (x == e->scrollX && y == e->scrollY) return; e->scrollX = x; e->scrollY = y; posDirty_ = true; scrolled_.insert(e); if (b != layout->list.box) { Rect k = Layout::toScreen(b, p, true); hurt(k, b); const Rect o = layout->toPlane({}, b->space == 1 ? Layout::Front : b->space); slid_.push_back({{k.x + o.x, k.y + o.y, k.w, k.h}, b->space}); } showBar(e); wake();
 }
 void Page::scrollIntoView(Node* n, const Str& block, bool smooth) {
   flush(); Rect r = Layout::boundingRect(n);
@@ -593,14 +615,29 @@ Element* Page::snapFind(Element* e, float x0, float y0, float& x, float& y, bool
   if (!c->s->snapMust && std::fabs(best.first - cur) > size * .3f) return nullptr;
   cur = best.first; return best.second;
 }
+// The list under the pointer, or the one being scrolled, gets a plane of its own if it can have one.
+void Page::tryList(Element* e) { auto& l = layout->list; if (l.want == e && (l.box || !e)) return; if (l.want != e) { l.want = e; posDirty_ = true; wake(); } }
+int Page::wheelWould(float x, float y) {
+  if (!doc || !layout || vetoed_ || fullscreenEl || x < 0 || doc->needsLayout || doc->needsStyle || posDirty_) return 0; auto h = layout->hitTest(x, y); Element* e = elOf(h.node); if (!e) return 0; Element *a = nullptr, *b = nullptr; const bool down = scrollerAt(e, 0, 1, a), up = scrollerAt(e, 0, -1, b);
+  Element* s = down ? a : up ? b : nullptr; if (!s && !(windowRoom(1) || windowRoom(-1))) s = listAtEnd(e); if (s != over_) { over_ = s; calm_ = clockMs(); }
+  if (s && layout->list.want != s && !overQ_) { overQ_ = true; auto z = alive_; later(dispatch_time(DISPATCH_TIME_NOW, 90 * NSEC_PER_MSEC), ^{ if (!*z) return; overQ_ = false; if (over_ && over_->box && layout && clockMs() - calm_ > 80 && clockMs() - lastWheel_ > 300) tryList(over_); }); }  // the pointer rests on a list: get it ready
+  auto goes = [&](Element* in, float dy) { if (!in && !windowRoom(dy)) in = listAtEnd(e); return in ? (layout->list.box && layout->list.want == in ? 2 : 0) : layout->maxScrollY() > 0 && (windowRoom(1) || windowRoom(-1)) ? 1 : 0; };
+  return goes(up ? b : nullptr, -1) | goes(down ? a : nullptr, 1) << 2;
+}
 void Page::snapEnd() { Element* e = snap_.e; snap_.settled = true; if (!e || !e->box) return; float x = e->scrollX, y = e->scrollY; if ((snap_.child = snapFind(e, snap_.x0, snap_.y0, x, y, false))) scrollTo(e, x, y, true); }
-void Page::wheel(float x, float y, float dx, float dy, int mods, int phase) {
+void Page::nudge(int goes, float dy) { if (!doc) return; if (goes == 1) scrollWindow(kNaN, layout->scrollY + dy, false); else if (Element* e = layout->list.want) scrollTo(e, e->scrollX, e->scrollY + dy, false); }
+uint32_t Page::canvas() const { for (Element* e : {doc ? doc->root() : nullptr, doc ? doc->body() : nullptr}) if (e && e->style && e->style->bg.a() == 255) return 0xff000000u | e->style->bg.r() << 16 | e->style->bg.g() << 8 | e->style->bg.b(); return 0; }
+// Can the window scroll that way? And if nothing can: the list there that has come to its end, so that it can say so.
+bool Page::windowRoom(float dy) const { if (fullscreenEl || (doc->body() && doc->body()->style && doc->body()->style->oy == Overflow::Hidden)) return false; return dy < 0 ? layout->scrollY > 0 : layout->scrollY < layout->maxScrollY() - .5f; }
+Element* Page::listAtEnd(Element* e) const { for (Box* b = e ? e->box : nullptr; b; b = b->parent) if (b != layout->root() && b->scroller() && (b->s->oy == Overflow::Auto || b->s->oy == Overflow::Scroll) && b->ch > b->padRect().h + 1 && !b->s->snapAxis) return b->el(); return nullptr; }
+// by: how far it moves the window or the list, when the app knows (it keeps to itself what goes past the end).
+void Page::wheel(float x, float y, float dx, float dy, int mods, int phase, float by) {
   if (!doc) return; flush(); restore_ = 0; mx_ = x; my_ = y; auto h = layout->hitTest(x, y); Element* e = h.node ? (h.node->isElement() ? (Element*)h.node : h.node->parentElement()) : nullptr; if (!e) return; uint64_t g = gen;
-  if (!hookBool("wheel", {wrap(e), JSValueMakeNumber(js, x), JSValueMakeNumber(js, y), JSValueMakeNumber(js, dx), JSValueMakeNumber(js, dy), JSValueMakeNumber(js, mods)}) || g != gen) return;
+  if (!hookBool("wheel", {wrap(e), JSValueMakeNumber(js, x), JSValueMakeNumber(js, y), JSValueMakeNumber(js, dx), JSValueMakeNumber(js, dy), JSValueMakeNumber(js, mods)}) || g != gen) { if (g == gen) vetoed_ = true; return; }
   double now = clockMs(); bool fresh = phase == 4 || (phase != 3 && now - lastWheel_ > 180) || (phase == 0 && std::fabs(x - wheelX_) + std::fabs(y - wheelY_) > 6); lastWheel_ = now; wheelX_ = x; wheelY_ = y; if (phase == 4) phase = 1;
   if (phase == 3 && snap_.e && snap_.settled) return;  // the swipe already chose where to land
   if (phase == 2) { if (snap_.e && !snap_.settled && snapStops(snap_.e)) snapEnd(); else if (snap_.e && !snap_.settled) phase = 0; else return; }
-  Element* s = nullptr; if (fresh || !latched_) { latched_ = false; latch_ = nullptr; bool in = scrollerAt(e, dx, dy, s); if (dx || dy) { latched_ = true; latch_ = in ? s : nullptr; } } else s = latch_;  // one gesture scrolls one thing
+  Element* s = nullptr; if (fresh || !latched_) { latched_ = false; latch_ = nullptr; bool in = scrollerAt(e, dx, dy, s); if (!in && dy && std::fabs(dy) > std::fabs(dx) && !fullscreenEl && !windowRoom(dy)) in = (s = listAtEnd(e)) != nullptr; if (dx || dy) { latched_ = true; latch_ = in ? s : nullptr; } } else s = latch_;  // one gesture scrolls one thing
   smooth_.clear();
   if (s && s->box && s->box->s->snapAxis) {
     if (snap_.e != s || snap_.settled || fresh) snap_ = {s, nullptr, s->scrollX, s->scrollY, false, snap_.seq};
@@ -609,7 +646,7 @@ void Page::wheel(float x, float y, float dx, float dy, int mods, int phase) {
     return;
   }
   if (std::fabs(dx) < std::fabs(dy) * 1.5f && !s) dx = 0;
-  if (s) scrollTo(s, s->scrollX + dx, s->scrollY + dy, false); else if ((dx || dy) && !fullscreenEl && !(doc->body() && doc->body()->style && doc->body()->style->oy == Overflow::Hidden)) scrollWindow(layout->scrollX + dx, layout->scrollY + dy, false);
+  if (!FACET_ISNAN(by)) dy = by; if (s && s->box && s->box->scroller() && !s->box->s->snapAxis && std::fabs(dx) <= std::fabs(dy)) tryList(s); if (s) scrollTo(s, s->scrollX + dx, s->scrollY + dy, false); else if ((dx || dy) && !fullscreenEl && !(doc->body() && doc->body()->style && doc->body()->style->oy == Overflow::Hidden)) scrollWindow(layout->scrollX + dx, layout->scrollY + dy, false);
 }
 
 // ---------------------------------------------------------------- pointer
@@ -791,7 +828,9 @@ bool Page::key(bool down, const Str& key, const Str& code, int kc, int mods, boo
   if (ed) { if (key == "Enter" && t->tag == T::input) { Element* f = t; while (f && f->tag != T::form) f = f->parentElement(); if (t->value != valueAtFocus_) { valueAtFocus_ = t->value; dispatch(t, "change", true, false); } if (g == gen && f) { Element* sb = nullptr; for (Node* n = f; n; n = n->nextInTree(f)) if (Element* e = n->asElement(); e && ((e->tag == T::button && ieq(e->attrOr(T::type, "submit"), "submit")) || (e->tag == T::input && ieq(e->attrOr(T::type), "submit")))) { sb = e; break; } if (sb) click(sb); else hook("submit", {wrap(f), JSValueMakeNull(js)}); } return true; } return false; }
   if ((key == "Enter" || key == " ") && doc->focused) { sv role = doc->focused->attrOr(T::role); if (doc->focused->tag == T::button || doc->focused->tag == T::select || (doc->focused->tag == T::a && key == "Enter") || (doc->focused->tag == T::input) || doc->focused->tag == T::summary) { click(doc->focused); return true; } if (!role.empty() && key == "Enter") return true; }
   bool up = key == "ArrowUp", arrow = up || key == "ArrowDown", ends = arrow && mods & Meta; if (mods & (Meta | Ctrl) && !ends) return false; float page = vh * .85f; Element* s = nullptr; float dy = ends ? (up ? -1e7 : 1e7) : arrow && mods & Alt ? (up ? -page : page) : arrow ? (up ? -60 : 60) : key == "PageDown" || (key == " " && !(mods & Shift)) ? page : key == "PageUp" || key == " " ? -page : key == "End" ? 1e7 : key == "Home" ? -1e7 : 0; if (!dy) return false;
-  if (scrollerAt(hover_ ? hover_ : t, 0, dy, s)) scrollTo(s, s->scrollX, aim(s) + dy, true); else if (!fullscreenEl) scrollWindow(kNaN, aim(nullptr) + dy, true); return true;
+  const bool in = scrollerAt(hover_ ? hover_ : t, 0, dy, s); if (in && s->box && s->box->scroller() && !s->box->s->snapAxis) { tryList(s); flush(); }
+  if (const int goes = in ? (layout->list.box && layout->list.want == s ? 2 : 0) : fullscreenEl ? 0 : 1; goes && std::fabs(dy) < 2.5f * vh && !styles->still && smooth_.empty() && client->coast(goes, dy)) return true;
+  if (in) scrollTo(s, s->scrollX, aim(s) + dy, true); else if (!fullscreenEl) scrollWindow(kNaN, aim(nullptr) + dy, true); return true;
 }
 float Page::aim(Element* e) { for (auto& s : smooth_) if (s.e == e) return s.y1; return e ? e->scrollY : layout->scrollY; }  // where a scroll already under way will end
 bool Page::setFullscreen(Element* e) {

@@ -20,14 +20,15 @@ struct PaintSelection { std::unordered_map<Node*, SelRange> text; Node* caretNod
 class Painter {
  public:
   Painter(CGContextRef c, float scale, Layout& l, ImageCache& im, PaintHost& h, Document* d) : c_(c), scale_(scale), lay_(l), img_(im), host_(h), doc_(d) {}
-  enum class Pass : uint8_t { All, Page, Front };          // everything; what slides with the page; what stays put, on clear ground
+  enum class Pass : uint8_t { Page, Under, List, Front, All };  // one plane (see Layout), all but the page on clear ground; or everything
   void paint(Rect damage, const PaintSelection* sel, Pass pass = Pass::All);
   static bool windowBar(const Layout& l, Document* d, Rect& out, float& strength); void drawBar();
+  static bool listBar(const Layout& l, const Box* b, Rect& out, float& strength);
   static bool caretRect(Node* n, uint32_t off, Rect& out);
   static Rect controlCaret(Element* e);
  private:
   CGContextRef c_; float scale_; Layout& lay_; ImageCache& img_; PaintHost& host_; Document* doc_;
-  Rect dmg_; const PaintSelection* sel_ = nullptr; Pass pass_ = Pass::All;
+  Rect dmg_; const PaintSelection* sel_ = nullptr; Pass pass_ = Pass::All; bool list_ = false;
   void ctx(Box* b);
   void box(Box* b, bool self);
   void layer(Box* l, Box* within);

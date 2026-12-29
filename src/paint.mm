@@ -10,7 +10,7 @@ CGPathRef roundedPath(Rect r, const float q[4]) {
   CGPathAddArcToPoint(p, nullptr, x, y + h, x, y, q[3]); CGPathAddArcToPoint(p, nullptr, x, y, x + w, y, q[0]); CGPathCloseSubpath(p);
   return p;
 }
-static bool radii(const Style& s, Rect r, float out[4], float inset = 0) {
+bool radii(const Style& s, Rect r, float out[4], float inset = 0) {
   float f = 1; for (int i = 0; i < 4; i++) out[i] = std::max(0.f, s.radius[i].orZero(std::min(r.w, r.h)));
   auto lim = [&](float a, float b, float side) { if (a + b > side && a + b > 0) f = std::min(f, side / (a + b)); };
   lim(out[0], out[1], r.w); lim(out[3], out[2], r.w); lim(out[0], out[3], r.h); lim(out[1], out[2], r.h);
@@ -43,7 +43,7 @@ static void drawGradient(CGContextRef c, const Gradient& g, Rect r, Color cur) {
 }
 void Painter::background(const Style& s, Rect r, const std::vector<BgLayer>& ls) {
   for (size_t i = ls.size(); i-- > 0;) {
-    auto& L = ls[i]; float iw = r.w, ih = r.h; ImageRef im;
+    auto& L = ls[i]; const Rect box = r; struct Back { Rect& r; Rect b; ~Back() { r = b; } } back{r, box}; if (L.fixed) r = {0, 0, lay_.vw, lay_.vh}; float iw = r.w, ih = r.h; ImageRef im;
     if (!L.url.empty()) { im = img_.get(host_.resolveUrl(L.url)); if (im->state != Image::Ready) continue; iw = im->w; ih = im->h; } else if (!L.grad) continue;
     float w = iw, h = ih;
     if (L.size) { float k = L.size == 1 ? std::max(r.w / iw, r.h / ih) : std::min(r.w / iw, r.h / ih); w = iw * k; h = ih * k; }
@@ -51,10 +51,12 @@ void Painter::background(const Style& s, Rect r, const std::vector<BgLayer>& ls)
     if (w <= 0 || h <= 0) continue;
     float x = r.x + L.px.px + L.px.pct * (r.w - w), y = r.y + L.py.px + L.py.pct * (r.h - h);
     float x0 = x, y0 = y, x1 = x + w, y1 = y + h;
-    if (L.repX) { x0 = x - std::ceil((x - r.x) / w) * w; x1 = r.x + r.w; } if (L.repY) { y0 = y - std::ceil((y - r.y) / h) * h; y1 = r.y + r.h; }
+    if (L.fixed && !im && w >= lay_.vw - .5f && h >= lay_.vh - .5f) { CGContextSaveGState(c_); CGContextClipToRect(c_, cg(box)); drawGradient(c_, *L.grad, {x, y, w, h}, s.color); CGContextRestoreGState(c_); continue; }  // beyond the window its last colours go on, for what is drawn before it slides in
+    if (L.fixed) { if (L.repX) x0 = x + std::floor((box.x - x) / w) * w, x1 = box.x + box.w; if (L.repY) y0 = y + std::floor((box.y - y) / h) * h, y1 = box.y + box.h; }
+    else { if (L.repX) { x0 = x - std::ceil((x - r.x) / w) * w; x1 = r.x + r.w; } if (L.repY) { y0 = y - std::ceil((y - r.y) / h) * h; y1 = r.y + r.h; } }
     CGImageRef b = im ? img_.bitmap(*im, (int)std::ceil(std::max(w, h) * scale_)) : nullptr; if (im && !b) continue;
     int guard = 0;
-    for (float yy = y0; yy < y1 - .01f; yy += h) for (float xx = x0; xx < x1 - .01f; xx += w) { Rect t{xx, yy, w, h}; if (!t.intersects(dmg_)) continue; if (guard++ > 4000) return; if (b) image(b, t); else { CGContextSaveGState(c_); CGContextClipToRect(c_, cg(t)); drawGradient(c_, *L.grad, t, s.color); CGContextRestoreGState(c_); } }
+    for (float yy = y0; yy < y1 - .01f; yy += h) for (float xx = x0; xx < x1 - .01f; xx += w) { Rect t{xx, yy, w, h}; if (!t.intersects(dmg_) && !L.fixed) continue; if (guard++ > 4000) return; if (b) image(b, t); else { CGContextSaveGState(c_); CGContextClipToRect(c_, cg(t)); drawGradient(c_, *L.grad, t, s.color); CGContextRestoreGState(c_); } }
   }
 }
 static CGColorSpaceRef colorSpace() { static CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB); return cs; }
@@ -240,28 +242,31 @@ void Painter::frags(Box* b) {
   }
 }
 void Painter::clipTo(Box* b) { Rect r = b->padRect(); float q[4]; if (radii(*b->s, b->rect(), q, std::max(b->b[0], b->b[3]))) { CGPathRef p = roundedPath(r, q); CGContextAddPath(c_, p); CGPathRelease(p); CGContextClip(c_); } else CGContextClipToRect(c_, cg(r)); }
+bool Painter::listBar(const Layout& l, const Box* b, Rect& out, float& k) {
+  Element* e = b->el(); if (!e || e->noBar || b->s->oy == Overflow::Hidden || b->ch <= b->h + 1 || !(l.steadyBars ? e->hovered : l.bar > 0 && l.barEl == e) || !b->s->scrollsY()) return false; k = .55f * (l.steadyBars ? 1 : l.bar);
+  Rect r = b->padRect(); float th = std::max(24.f, r.h * r.h / b->ch), at = e->scrollY / std::max(1.f, b->ch - r.h); if (b->s->column && b->s->reverse) at += 1; const float y = r.y + (r.h - th) * std::clamp(at, 0.f, 1.f); out = {r.x + r.w - 9, y + 2, 6, th - 4}; return true;
+}
 void Painter::scrollbar(Box* b) {
-  Element* e = b->el(); if (!e || e->noBar || b->s->oy == Overflow::Hidden || b->ch <= b->h + 1 || !(lay_.steadyBars ? e->hovered : lay_.bar > 0 && lay_.barEl == e) || !b->s->scrollsY()) return; float al = lay_.steadyBars ? 1 : lay_.bar;
-  Rect r = b->padRect(); float th = std::max(24.f, r.h * r.h / b->ch), y = r.y + (r.h - th) * e->scrollY / std::max(1.f, b->ch - r.h); float q[4] = {3, 3, 3, 3}; CGPathRef p = roundedPath({r.x + r.w - 9, y + 2, 6, th - 4}, q); CGContextSetRGBFillColor(c_, .5, .5, .5, .55 * al); CGContextAddPath(c_, p); CGContextFillPath(c_); CGPathRelease(p);
+  Rect r; float k; if (!listBar(lay_, b, r, k)) return; float q[4] = {3, 3, 3, 3}; CGPathRef p = roundedPath(r, q); CGContextSetRGBFillColor(c_, .5, .5, .5, k); CGContextAddPath(c_, p); CGContextFillPath(c_); CGPathRelease(p);
 }
 void Painter::content(Box* b) {
-  if (b->kind == Box::Replaced) { replaced(b); return; }
+  if (b->kind == Box::Replaced) { replaced(b); return; } if (b == lay_.list.box && pass_ != Pass::All) return;  // on a plane of its own
   if (!b->inlineCtx) for (Box* k : b->kids) { if (k->kind == Box::Text || (k->pseudo != 3 && (k->s->positioned() || k->s->stacking() || (!k->s->zAuto && k->flexItem)))) continue; box(k, true); }
   frags(b);
 }
 void Painter::box(Box* b, bool self) {
   if (!b->ink.intersects(dmg_)) return;
   if (self && b->pseudo != 3 && b->rect().intersects({dmg_.x - 60, dmg_.y - 60, dmg_.w + 120, dmg_.h + 120})) decorations(b, b->rect());
-  if (b->kind == Box::Block && b->s->clips() && b != lay_.root() && b->pseudo != 3) { if (!b->rect().intersects(dmg_)) return; CGContextSaveGState(c_); clipTo(b); content(b); scrollbar(b); CGContextRestoreGState(c_); }
+  if (b->kind == Box::Block && b->s->clips() && b != lay_.root() && b->pseudo != 3) { if (!b->rect().intersects(dmg_)) return; if (b == lay_.list.box && pass_ != Pass::All) return; CGContextSaveGState(c_); clipTo(b); content(b); scrollbar(b); CGContextRestoreGState(c_); }
   else content(b);
 }
 void Painter::layer(Box* l, Box* within) {
   if (!l->vis.intersects(dmg_) && l->layers.empty()) return;
-  const bool own = l->s->stacking() || (!l->s->zAuto && l->flexItem), up = pass_ != Pass::All && lay_.up(l); if (pass_ == Pass::Page && up) return; if (pass_ == Pass::Front && !up && (!own || l->layers.empty())) return;
+  const bool own = l->s->stacking() || (!l->s->zAuto && l->flexItem), mine = pass_ == Pass::All || l->plane == (uint8_t)pass_; if (!mine && (!l->mixed || !own)) return;
   bool saved = false;
-  for (Box* c = l->clip; c; c = c->clip) { if (!saved) { CGContextSaveGState(c_); saved = true; } clipTo(c); if (c == within) break; bool in = false; for (Box* p = c; p; p = p->parent) if (p == within) { in = true; break; } if (!in) break; }
-  if (pass_ == Pass::Front && !up) for (Box* k : l->layers) layer(k, l);
-  else { Pass was = pass_; if (up) pass_ = Pass::All; if (own) ctx(l); else box(l, true); pass_ = was; }
+  for (Box* c = l->clip; c; c = c->clip) { if (list_ && c == lay_.list.box) break; if (!saved) { CGContextSaveGState(c_); saved = true; } clipTo(c); if (c == within) break; bool in = false; for (Box* p = c; p; p = p->parent) if (p == within) { in = true; break; } if (!in) break; }
+  if (!mine) for (Box* k : l->layers) layer(k, l);
+  else { Pass was = pass_; if (!l->mixed) pass_ = Pass::All; if (own) ctx(l); else box(l, true); pass_ = was; }
   if (saved) CGContextRestoreGState(c_);
 }
 void Painter::withFilter(Box* b, const std::function<void()>& fn) {
@@ -313,7 +318,7 @@ void Painter::ctx(Box* b) {
       for (; i < b->layers.size() && b->layers[i]->s->z < 0; i++) layer(b->layers[i], b);
       if (clip) { CGContextSaveGState(c_); clipTo(b); } content(b); if (clip) { CGContextRestoreGState(c_); }
       for (; i < b->layers.size(); i++) layer(b->layers[i], b);
-      if (clip) scrollbar(b);
+      if (clip && (b != lay_.list.box || pass_ == Pass::All)) scrollbar(b);
     } else { size_t i = 0; for (; i < b->layers.size() && b->layers[i]->s->z < 0; i++) layer(b->layers[i], b); if (isRoot) content(b); for (; i < b->layers.size(); i++) layer(b->layers[i], b); }
   };
   if (!s.filter.empty() && !isRoot) withFilter(b, body); else body();
@@ -336,16 +341,18 @@ bool Painter::caretRect(Node* n, uint32_t off, Rect& out) {
   return false;
 }
 void Painter::paint(Rect d, const PaintSelection* sel, Pass pass) {
-  dmg_ = d; sel_ = sel; pass_ = pass; Box* r = lay_.root(); Box* top = doc_->fullscreen ? doc_->fullscreen->box : nullptr; if (top && pass == Pass::Page) return;
+  dmg_ = d; sel_ = sel; pass_ = pass; Box* r = lay_.root(); Box* top = doc_->fullscreen ? doc_->fullscreen->box : nullptr;
   CGContextSaveGState(c_); CGContextClipToRect(c_, cg(d)); CGContextSetShouldSmoothFonts(c_, false);
-  if (pass != Pass::Front && !top) {  // The canvas takes the root's background, or the body's when the root has none.
+  if ((pass == Pass::Page || pass == Pass::All) && !top) {  // The canvas takes the root's background, or the body's when the root has none.
     const Style* bg = r ? r->s : nullptr; if (bg && !bg->bg.a() && bg->bgLayers.empty()) if (Element* b = doc_->body(); b && b->style) bg = b->style.p;
     CGContextSetRGBFillColor(c_, 1, 1, 1, 1); CGContextFillRect(c_, cg(d));
     if (bg && bg->bg.a()) { fill(bg->bg, *bg); CGContextFillRect(c_, cg(d)); }
   }
+  Layout::List& li = lay_.list; if (top && pass != Pass::Front && pass != Pass::All) { CGContextRestoreGState(c_); return; }
   if (top) { CGContextSetRGBFillColor(c_, 0, 0, 0, 1); CGContextFillRect(c_, cg(d)); pass_ = Pass::All; ctx(top); }
-  else if (r && pass == Pass::Front) for (Box* l : r->layers) layer(l, r); else if (r) ctx(r);
-  if (sel && sel->caretOn && sel->caretNode) { Rect k; if (caretRect(sel->caretNode, sel->caretOff, k)) { Element* e = sel->caretNode->isElement() ? (Element*)sel->caretNode : sel->caretNode->parentElement(); if (e && e->style && (pass == Pass::All || top || lay_.front(e->box) == (pass == Pass::Front))) { fill(e->style->color, *e->style); CGContextFillRect(c_, cg(k)); } } }
+  else if (pass == Pass::List) { if (li.box) { pass_ = Pass::All; list_ = true; for (size_t i = 0; i < li.before; i++) layer(li.rides[i], li.box); Box* b = li.box; if (!b->inlineCtx) for (Box* k : b->kids) if (k->kind != Box::Text && (k->pseudo == 3 || !k->layered)) box(k, true); frags(b); for (size_t i = li.before; i < li.rides.size(); i++) layer(li.rides[i], li.box); list_ = false; } }
+  else if (r && (pass == Pass::Under || pass == Pass::Front)) for (Box* l : r->layers) layer(l, r); else if (r) ctx(r);
+  if (sel && sel->caretOn && sel->caretNode) { Rect k; if (caretRect(sel->caretNode, sel->caretOff, k)) { Element* e = sel->caretNode->isElement() ? (Element*)sel->caretNode : sel->caretNode->parentElement(); if (e && e->style && (pass == Pass::All || top || (e->box && lay_.inside(e->box) == (uint8_t)pass))) { fill(e->style->color, *e->style); CGContextFillRect(c_, cg(k)); } } }
   if (pass == Pass::All) drawBar();
   CGContextRestoreGState(c_);
 }

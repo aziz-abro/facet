@@ -85,8 +85,18 @@ struct Held { Page* p = nullptr; Held() = default; explicit Held(Page* q) { if (
 // What the window needs to know about the page at any time, without waiting for it.
 struct State { Str url, title; bool loading = false, back = false, fwd = false, editing = false, copyable = false, password = false; float cx = 0, cy = 0, cw = 0, ch = 0; bool operator==(const State&) const = default; };
 // Scrolling does not wait for the page either: the window slides the squares that are already drawn, and the page catches up. All in screen pixels.
-struct Wheel { NSPoint p; float dx, dy; int mods, phase; bool ahead; int spot; };
-struct Glide { std::mutex m; std::vector<Wheel> wheels; bool simple = false, window = false; float ps = 2, points = 2; int x = 0, at = 0, from = 0, to = 0, most = 0, high = 0; int spot = 0; long sent = 0, done = 0, slides = 0, shorts = 0, wrong = 0; NSPoint where{}; double when = -1e9, barY = 0, barK = 0; bool move = false; NSPoint mp{}; int mb = 0, mm = 0; };
+struct Wheel { NSPoint p; float dx, dy; int mods, phase, ahead, spot; float by; int only; };  // ahead: 1 the window has moved already, 2 the list has; by: how far; only: no wheel, just move that
+// A plane that slides: where the page last put it, which rows are ready, how far it can go, and what was sent to the page and what has arrived there.
+struct Slide { bool on = false; int x = 0, at = 0, from = 0, to = 0, least = 0, most = 0, high = 0; long sent = 0, done = 0; double barY = 0, barK = 0;
+  int now(long& shorts) const { if (!on || sent == done) return at; int want = (int)std::clamp<long>(at + sent - done, std::min(least, at), std::max(most, at)), y = std::clamp(want, std::min(from, at), std::max(to - high, at)); if (y != want) shorts++; return y; } };
+// Past its end, what scrolls gives way a little and springs back, like everything else on a Mac.
+struct Pull { int goes = 0; double raw = 0, x0 = 0, v0 = 0, t0 = 0; bool free = false;  // raw: how far the fingers went past the end; free: they have let go
+  double shown(double room, double now) const { if (!goes) return 0; if (free) { const double t = (now - t0) / 1000; return (x0 + .31 * v0 * t) * std::exp(-12.5 * t); } const double d = room * .8, r = std::fabs(raw); return std::copysign(d * (1 - 1 / (r * .5 / d + 1)), raw); }
+  void hold(double room, double now) { const double d = room * .8, x = std::clamp(shown(room, now), -d * .9, d * .9); raw = std::copysign(std::fabs(x) * d / (.5 * (d - std::fabs(x))), x); free = false; }
+  void let(double room, double now, double v) { x0 = shown(room, now); v0 = v; t0 = now; free = true; } };
+// What a key or a click of the mouse wheel asked for, still to be scrolled.
+struct Coast { double left = 0, at = 0; int goes = 0, mods = 0; NSPoint p{}; };
+struct Glide { std::mutex m; std::vector<Wheel> wheels; Slide win, list; int goes = 0; float ps = 2, points = 2; bool rides = false; CGPoint well{}; int spot = 0; Pull pull; Coast coast; double lastD = -1e9, speed = 0; bool deaf = false; long slides = 0, shorts = 0, wrong = 0; NSPoint where{}; double when = -1e9; NSPoint near{-1e9, -1e9}; int would = 0; bool move = false; NSPoint mp{}; int mb = 0, mm = 0; };
 
 struct Client : PageClient {
   __weak FTView* view; __weak FTController* app; CompatLog compat; std::unique_ptr<Net> net; std::unique_ptr<Page> page; State told; void publish();
@@ -94,17 +104,17 @@ struct Client : PageClient {
   void scheduleFrame() override; void titleChanged(const Str&) override; void urlChanged(const Str&) override; void loading(bool) override; void openExternal(const Str&) override; void console(const Str&, const Str&) override; void cursor(Cursor) override;
   bool wasFull = false, askedFull = false; bool lessMotion() override { return isStill; } void saveFile(NSData*, const Str&) override;
   bool dialog(const Str&, const Str&) override; Str notify(const Str&, const std::vector<Str>&, std::function<void(Str)>) override; void setClipboard(const Str&) override; void pickFiles(bool, const Str&, std::function<void(std::vector<Str>)>) override; void popupMenu(const std::vector<Str>&, int, facet::Rect, std::function<void(int)>) override;
-  struct Spot { AVPlayer* pl; facet::Rect r; Fit fit; bool shown, front; }; std::unordered_map<void*, Spot> spots;
-  void placeVideo(void*, AVPlayer*, facet::Rect, Fit, bool, bool) override; bool hasVideoLayers() override { return true; } bool steadyBars() override { return isSteady; } void fullscreen(bool) override; void editingChanged() override; bool visible() override; bool focused() override; void screenSize(float&, float&) override;
+  struct Spot { AVPlayer* pl; facet::Rect r; Fit fit; bool shown; int plane; }; std::unordered_map<void*, Spot> spots;
+  bool coast(int, float) override; void placeVideo(void*, AVPlayer*, facet::Rect, Fit, bool, int) override; bool hasVideoLayers() override { return true; } bool steadyBars() override { return isSteady; } void fullscreen(bool) override; void editingChanged() override; bool visible() override; bool focused() override; void screenSize(float&, float&) override;
 };
 
 @interface FTView : NSView <NSTextInputClient, NSMenuItemValidation> {
  @public
   std::unique_ptr<Client> client; NSString* marked; NSRange markedSel; bool keyHandled; CGFloat zoom; NSCursor* cur;
-  CALayer *base, *movies[2], *planes[2], *thumb, *bar; std::unique_ptr<Tiles> tiles; FTHint* arrow; bool swiping, idleQ, restQ, resizeQ, began; std::atomic<bool> covered, asked; State st; Glide glide; long applied; CADisplayLink* rollLink; std::shared_ptr<std::pair<int, int>> rollN; NSPoint rollAt; int rollI, rollMoves; double rollT, rollLast, rollSeen, rollLag, rollEnd, rollWas; std::vector<double> rollGaps; double lastDraw, hiddenAt; uint32_t topColor; std::unordered_map<void*, AVPlayerLayer*> movie;
+  CALayer *base, *movies[4], *planes[4], *rim, *well, *thumb, *thumb2, *cover, *bar; CADisplayLink* flowLink; uint32_t canvas; bool stretchy; std::unique_ptr<Tiles> tiles; FTHint* arrow; bool swiping, idleQ, restQ, resizeQ, began; std::atomic<bool> covered, asked; State st; Glide glide; long applied[3]; CADisplayLink* rollLink; std::shared_ptr<std::pair<int, int>> rollN; NSPoint rollAt; int rollI, rollMoves; double rollT, rollLast, rollSeen, rollLag, rollEnd, rollWas; std::vector<double> rollGaps; double lastDraw, hiddenAt; uint32_t topColor; std::unordered_map<void*, AVPlayerLayer*> movie;
   bool loadingShown; double loadAt; bool resized; CADisplayLink* link; double frameMs, worstMs; std::atomic<long> frames; int popupPick;
 }
-- (void)start; - (void)needFrame; - (void)draw; - (void)progress:(BOOL)on; - (BOOL)seen; - (void)seenChanged; - (void)sync; - (Held)page; - (void)facts; - (void)roll:(NSString*)spec; - (void)scroll:(NSPoint)p x:(float)dx y:(float)dy mods:(int)m phase:(int)ph;
+- (void)start; - (void)needFrame; - (void)draw; - (void)progress:(BOOL)on; - (BOOL)seen; - (void)seenChanged; - (void)guess; - (void)slide; - (void)uncover; - (void)flow; - (void)coast:(double)by goes:(int)goes at:(NSPoint)p mods:(int)m; - (void)sync; - (Held)page; - (void)facts; - (void)roll:(NSString*)spec; - (void)scroll:(NSPoint)p x:(float)dx y:(float)dy mods:(int)m phase:(int)ph;
 @end
 
 @implementation FTView
@@ -115,7 +125,7 @@ struct Client : PageClient {
 - (instancetype)initWithFrame:(NSRect)r {
   if ((self = [super initWithFrame:r])) {
     zoom = 1; cur = NSCursor.arrowCursor; self.layer = [CALayer layer]; self.wantsLayer = YES; self.layer.masksToBounds = YES; id off = @{@"contents": NSNull.null, @"bounds": NSNull.null, @"position": NSNull.null, @"hidden": NSNull.null, @"sublayers": NSNull.null, @"backgroundColor": NSNull.null};
-    auto mk = [&] { CALayer* l = [CALayer layer]; l.anchorPoint = CGPointZero; l.actions = off; [self.layer addSublayer:l]; return l; }; base = mk(); for (int i = 0; i < 2; i++) { movies[i] = mk(); planes[i] = mk(); } self.layer.geometryFlipped = NO; thumb = mk(); thumb.cornerRadius = 3.5; thumb.hidden = YES; bar = mk(); bar.opacity = 0; bar.backgroundColor = [NSColor colorWithSRGBRed:.03 green:.4 blue:1 alpha:1].CGColor;
+    auto mk = [&] { CALayer* l = [CALayer layer]; l.anchorPoint = CGPointZero; l.actions = off; [self.layer addSublayer:l]; return l; }; auto into = [&](CALayer* in) { CALayer* l = mk(); [in addSublayer:l]; return l; }; base = mk(); for (int i = 0; i < 4; i++) { if (i == 2) { rim = mk(); rim.masksToBounds = NO; well = into(rim); well.masksToBounds = YES; rim.hidden = YES; } movies[i] = i == 2 ? into(well) : mk(); planes[i] = i == 2 ? into(well) : mk(); if (i == 2) { thumb2 = into(well); thumb2.cornerRadius = 3; thumb2.hidden = YES; } } self.layer.geometryFlipped = NO; thumb = mk(); thumb.cornerRadius = 3.5; thumb.hidden = YES; for (CALayer* t : {thumb, thumb2}) { CGColorRef c = CGColorCreateGenericGray(.5, 1); t.backgroundColor = c; CGColorRelease(c); } cover = mk(); { CALayer* gem = into(cover); gem.name = @"gem"; gem.bounds = CGRectMake(0, 0, 88, 88); gem.anchorPoint = CGPointMake(.5, .5); } bar = mk(); bar.opacity = 0; id soft = [NSUserDefaults.standardUserDefaults objectForKey:@"NSScrollViewRubberbanding"]; stretchy = !soft || [soft boolValue]; bar.backgroundColor = [NSColor colorWithSRGBRed:.03 green:.4 blue:1 alpha:1].CGColor;
     [self registerForDraggedTypes:@[NSPasteboardTypeFileURL]];
   }
   return self;
@@ -124,22 +134,32 @@ struct Client : PageClient {
   // A test profile (FACET_PROFILE) never shares cookies with the real app.
   [NSFileManager.defaultManager removeItemAtPath:[supportDir() stringByAppendingPathComponent:@"Profile/tmp"] error:nil]; client = std::make_unique<Client>(); client->view = self; [self facts]; startEngine();
   engineSync(^{  // the script engine belongs to the thread that starts it
-    client->net = std::make_unique<Net>(testing()); client->page = std::make_unique<Page>(client.get(), client->net.get(), str([supportDir() stringByAppendingPathComponent:@"Profile"])); tiles = std::make_unique<Tiles>(client->page.get()); for (int i = 0; i < 2; i++) tiles->host[i] = planes[i]; tiles->movies = movies[0]; client->page->allowNavigation = isHome; client->page->userActivated = false;
-    tiles->place = [self](int x, int y, int from, int to) { std::lock_guard l(glide.m); Page* p = client->page.get(); glide.x = x; glide.at = y; glide.from = from; glide.to = to; glide.high = (int)std::lround(p->vh * p->dpr); glide.most = p->layout ? (int)std::lround(p->layout->maxScrollY() * p->dpr) : 0; glide.simple = p->simple() && !p->fullscreenEl; glide.done = applied; [self slide]; };
+    client->net = std::make_unique<Net>(testing()); client->page = std::make_unique<Page>(client.get(), client->net.get(), str([supportDir() stringByAppendingPathComponent:@"Profile"])); tiles = std::make_unique<Tiles>(client->page.get()); for (int i = 0; i < 4; i++) tiles->host[i] = planes[i]; tiles->movies = movies[0]; client->page->allowNavigation = isHome; client->page->userActivated = false;
+    tiles->place = [self](const Tiles::Stand& a, const Tiles::Stand& b) {
+      std::lock_guard l(glide.m); Page* p = client->page.get(); Layout* y = p->layout.get(); const float ps = p->dpr; auto& w = glide.win; w = {p->simple() && !p->fullscreenEl, a.x, a.y, a.from, a.to, 0, y ? (int)std::lround(y->maxScrollY() * ps) : 0, (int)std::lround(p->vh * ps), w.sent, applied[1], w.barY, w.barK};
+      auto& i = glide.list; const bool had = i.on; i.on = y && y->list.box && b.to > b.from; if (!i.on) { if (had) rim.hidden = YES; i.sent = i.done = applied[2]; } else {
+        const auto& li = y->list; auto px = [&](float v) { return std::lround(v * ps); }; const float W = p->vw * ps, H = p->vh * ps; const CGFloat k = 1 / glide.points; const long x0 = std::max(0l, px(li.see.x)), y0 = std::max(0l, px(li.see.y)), x1 = std::min((long)W, px(li.see.x + li.see.w)), y1 = std::min((long)H, px(li.see.y + li.see.h)); float least, most; p->listRange(least, most);
+        i = {true, b.x, b.y, b.from, b.to, (int)(px(least) + y0), (int)(px(most) + y0), (int)(y1 - y0), had ? i.sent : applied[2], applied[2], i.barY, i.barK}; glide.rides = li.box->stuck != 1; const bool cut = li.corners; CGRect r = cut ? CGRectMake(li.rim.x * ps * k, li.rim.y * ps * k, li.rim.w * ps * k, li.rim.h * ps * k) : CGRectMake(x0 * k, y0 * k, (x1 - x0) * k, (y1 - y0) * k), in = CGRectMake(x0 * k - r.origin.x, y0 * k - r.origin.y, (x1 - x0) * k, (y1 - y0) * k);
+        glide.well = r.origin; if (!CGRectEqualToRect(rim.bounds, CGRectMake(0, 0, r.size.width, r.size.height))) rim.bounds = CGRectMake(0, 0, r.size.width, r.size.height); if (!CGRectEqualToRect(well.frame, in)) well.frame = in; if (rim.masksToBounds != cut) rim.masksToBounds = cut; const CGFloat R = cut ? li.round * ps * k : 0; if (rim.cornerRadius != R) rim.cornerRadius = R;
+        const CACornerMask m = (li.corners & 1 ? kCALayerMinXMinYCorner : 0) | (li.corners & 2 ? kCALayerMaxXMinYCorner : 0) | (li.corners & 4 ? kCALayerMaxXMaxYCorner : 0) | (li.corners & 8 ? kCALayerMinXMaxYCorner : 0); if (cut && rim.maskedCorners != m) rim.maskedCorners = m; if (rim.hidden) rim.hidden = NO; }
+      [self slide]; };
   });
   [self sync];
 }
 - (Held)page { return Held(client ? client->page.get() : nullptr); }
-// Puts the page plane where the scrolling fingers want it, as far as it is drawn. Called with `glide` locked, from either thread.
+// Puts the sliding planes where the scrolling fingers want them, as far as they are drawn. Called with `glide` locked, from either thread.
 - (void)slide {
-  auto& g = glide; int y = g.at; if (g.simple && g.sent != g.done) { int want = (int)std::clamp<long>(g.at + g.sent - g.done, 0, std::max(g.most, g.at)); y = std::clamp(want, std::min(g.from, g.at), std::max(g.to - g.high, g.at)); if (y != want) g.shorts++; }
-  CGPoint p = CGPointMake(-g.x / g.points, -y / g.points); if (!CGPointEqualToPoint(planes[0].position, p)) { planes[0].position = p; movies[0].position = p; g.slides++; } CGPoint b = CGPointMake(thumb.position.x, g.barY + (y - g.at) * g.barK); if (!thumb.hidden && !CGPointEqualToPoint(thumb.position, b)) thumb.position = b;
+  auto& g = glide; const double k = 1 / g.points; const int y = g.win.now(g.shorts); auto move = [&](CALayer* l, CGFloat x, CGFloat y) { CGPoint p = CGPointMake(x, y); if (CGPointEqualToPoint(l.position, p)) return false; l.position = p; return true; };
+  const double now = nowMs(), pull = g.pull.shown(g.pull.goes == 2 ? g.list.high : g.win.high, now), pw = g.pull.goes == 1 ? pull : 0, pl = g.pull.goes == 2 ? pull : 0;
+  if (move(planes[0], -g.win.x * k, -(y + pw) * k)) { movies[0].position = planes[0].position; g.slides++; } if (!thumb.hidden) move(thumb, thumb.position.x, g.win.barY + (y - g.win.at) * g.win.barK);
+  if (!g.list.on) return; const int v = g.list.now(g.shorts); move(rim, g.well.x, g.well.y - (g.rides ? (y - g.win.at + pw) * k : 0)); if (move(planes[2], -g.list.x * k, -(v + pl) * k)) { movies[2].position = planes[2].position; g.slides++; } if (!thumb2.hidden) move(thumb2, thumb2.position.x, g.list.barY + (v - g.list.at) * g.list.barK);
 }
 - (void)facts { if (!client) return; NSRect r = (self.window.screen ?: NSScreen.mainScreen).frame; client->screenW = r.size.width; client->screenH = r.size.height; client->isFocused = self.window.isKeyWindow && NSApp.isActive; client->isStill = NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion; client->isSteady = NSScroller.preferredScrollerStyle == NSScrollerStyleLegacy; }
 - (BOOL)dark { return [[NSApp.effectiveAppearance bestMatchFromAppearancesWithNames:@[NSAppearanceNameAqua, NSAppearanceNameDarkAqua]] isEqual:NSAppearanceNameDarkAqua]; }
 - (void)sync {
   if (!client || !tiles) return; [self facts]; CGFloat s = self.window ? self.window.backingScaleFactor : 2; NSSize z = self.bounds.size; if (z.width < 1 || z.height < 1) return;
-  [CATransaction begin]; [CATransaction setDisableActions:YES]; base.frame = self.bounds; base.backgroundColor = (self.dark ? [NSColor colorWithSRGBRed:.11 green:.114 blue:.118 alpha:1] : NSColor.whiteColor).CGColor; [CATransaction commit];
+  [CATransaction begin]; [CATransaction setDisableActions:YES]; base.frame = self.bounds; base.backgroundColor = (self.dark ? [NSColor colorWithSRGBRed:.11 green:.114 blue:.118 alpha:1] : NSColor.whiteColor).CGColor; canvas = 0; if (cover) { cover.frame = self.bounds; cover.backgroundColor = base.backgroundColor; CALayer* gem = cover.sublayers.firstObject; gem.position = CGPointMake(NSMidX(self.bounds), NSMidY(self.bounds) - 20); if (!gem.contents) { gem.contentsGravity = kCAGravityResizeAspect; if (NSString* f = [NSBundle.mainBundle pathForResource:@"Facet" ofType:@"icns"]) if (CGImageSourceRef o = CGImageSourceCreateWithURL((__bridge CFURLRef)[NSURL fileURLWithPath:f], nil)) { CGImageRef i = CGImageSourceCreateThumbnailAtIndex(o, 0, (__bridge CFDictionaryRef)@{(id)kCGImageSourceCreateThumbnailFromImageAlways: @YES, (id)kCGImageSourceThumbnailMaxPixelSize: @176}); gem.contents = (__bridge id)i; CGImageRelease(i); CFRelease(o); }  // not the app's own icon image: that keeps every size in memory
+      CABasicAnimation* a = [CABasicAnimation animationWithKeyPath:@"opacity"]; a.fromValue = @0; a.toValue = @1; a.beginTime = CACurrentMediaTime() + .12; a.duration = .3; a.fillMode = kCAFillModeBackwards; [gem addAnimation:a forKey:nil]; } } [CATransaction commit];
   auto p = self.page; if (!p) return; { std::lock_guard l(glide.m); glide.ps = s * zoom; glide.points = s; } tiles->points = s; tiles->reset(); if (p->layout) p->layout->steadyBars = client->steadyBars(); p->resize(z.width / zoom, z.height / zoom, s * zoom, self.dark); p->repaintAll();
 }
 - (void)setFrameSize:(NSSize)s { [super setFrameSize:s]; if (!self.inLiveResize || !tiles || !tiles->shown()) { [self sync]; return; } resized = YES; if (resizeQ) return; resizeQ = true; dispatch_async(dispatch_get_main_queue(), ^{ self->resizeQ = false; if (!self->resized) return; self->resized = NO; [self sync]; if (auto p = self.page) [self draw]; }); }  // while the edge is dragged, once per frame is enough
@@ -147,6 +167,11 @@ struct Client : PageClient {
 - (void)viewDidChangeBackingProperties { [super viewDidChangeBackingProperties]; [self sync]; }
 - (void)viewDidMoveToWindow { [super viewDidMoveToWindow]; if (self.window && !link) { link = [self displayLinkWithTarget:self selector:@selector(tick:)]; [link addToRunLoop:NSRunLoop.mainRunLoop forMode:NSRunLoopCommonModes]; link.paused = YES; } [self sync]; }
 - (void)updateLayer {}
+// Until there is a first picture, the window shows the gem; then the page fades in.
+- (void)uncover {
+  CALayer* c = cover; if (!c) return; cover = nil; [CATransaction begin]; [CATransaction setCompletionBlock:^{ [c removeFromSuperlayer]; }]; CABasicAnimation* a = [CABasicAnimation animationWithKeyPath:@"opacity"]; a.fromValue = @1; a.toValue = @0; a.duration = client->lessMotion() ? .1 : .24; a.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseOut]; c.opacity = 0; [c addAnimation:a forKey:nil];
+  if (!client->lessMotion()) { CABasicAnimation* z = [CABasicAnimation animationWithKeyPath:@"transform.scale"]; z.toValue = @1.12; z.duration = .24; z.fillMode = kCAFillModeForwards; z.removedOnCompletion = NO; z.timingFunction = a.timingFunction; [c.sublayers.firstObject addAnimation:z forKey:nil]; } [CATransaction commit];
+}
 // Nobody can see a covered or minimised window: no drawing, no animation frames, and one look a second for a new title.
 - (BOOL)seen { static const bool forced = aid("FACET_SNAPSHOT") && !aid("FACET_COVERED"); return forced || (!aid("FACET_COVERED") && (self.window.occlusionState & NSWindowOcclusionStateVisible)); }
 - (void)needFrame {
@@ -172,12 +197,17 @@ struct Client : PageClient {
 - (void)draw {
   if (!holdsPage()) { NSLog(@"draw without the page"); return; }
   Page* p = client->page.get(); double t0 = nowMs(); std::vector<Wheel> l; { std::lock_guard g(glide.m); l.swap(glide.wheels); }
-  [CATransaction begin]; [CATransaction setDisableActions:YES]; for (auto& w : l) { p->wheel(w.p.x, w.p.y, w.dx, w.dy, w.mods, w.phase); if (w.ahead) applied += std::lround(w.dy * glide.ps); } if (!l.empty()) { std::lock_guard g(glide.m); if (l.back().spot == glide.spot) glide.window = p->windowTakesWheel(); if (l.back().ahead && !p->windowTakesWheel()) glide.wrong++; }
-  p->frame(); const long had = tiles->drawn, went = glide.at; const bool more = tiles->update(6);
-  facet::Rect r; float k = 0; { const bool on = p->windowBar(r, k); std::lock_guard g(glide.m); if (on) { CGRect b = CGRectMake(0, 0, r.w * zoom, r.h * zoom); if (!CGRectEqualToRect(thumb.bounds, b)) thumb.bounds = b; if (!thumb.backgroundColor) thumb.backgroundColor = CGColorCreateGenericGray(.5, 1); thumb.opacity = k; thumb.hidden = NO; glide.barY = r.y * zoom; glide.barK = glide.most > 0 ? (p->vh - r.h) * zoom / glide.most : 0; if (thumb.position.x != r.x * zoom) thumb.position = CGPointMake(r.x * zoom, glide.barY); [self slide]; } else if (!thumb.hidden) thumb.hidden = YES; }
-  const bool slid = went != glide.at, drew = had != tiles->drawn;
+  [CATransaction begin]; [CATransaction setDisableActions:YES]; for (auto& w : l) { if (w.only) p->nudge(w.only, w.by); else p->wheel(w.p.x, w.p.y, w.dx, w.dy, w.mods, w.phase, w.ahead ? w.by : kNaN); if (w.ahead) applied[w.ahead] += std::lround(w.by * glide.ps); }
+  p->frame(); const long had = tiles->drawn, went = glide.win.at, went2 = glide.list.at; const bool more = tiles->update(6);
+  { std::lock_guard g(glide.m); if (!l.empty() && !l.back().only) { const int goes = p->wheelGoes(); if (l.back().spot == glide.spot) glide.goes = goes; if (l.back().ahead && l.back().ahead != goes) { glide.wrong++; if (glide.pull.goes && glide.pull.goes != goes) glide.pull = {}; } } [self guess];
+    auto show = [&](CALayer* t, bool on, facet::Rect r, float k, float dx, float dy, Slide& s, float room) { if (!on) { if (!t.hidden) t.hidden = YES; return; } CGRect b = CGRectMake(0, 0, r.w * zoom, r.h * zoom); if (!CGRectEqualToRect(t.bounds, b)) t.bounds = b; if (std::fabs(t.opacity - k) > .01f) { CABasicAnimation* a = [CABasicAnimation animationWithKeyPath:@"opacity"]; a.fromValue = @(t.presentationLayer ? t.presentationLayer.opacity : t.opacity); a.duration = k > t.opacity ? .05 : .12; [t addAnimation:a forKey:@"fade"]; t.opacity = k; } s.barY = r.y * zoom - dy; s.barK = s.most > s.least ? (room - r.h) * zoom / (s.most - s.least) : 0; if (t.hidden || t.position.x != r.x * zoom - dx) { t.hidden = NO; t.position = CGPointMake(r.x * zoom - dx, s.barY); } };
+    facet::Rect r; float k = 0; bool on = p->windowBar(r, k); show(thumb, on, r, k, 0, 0, glide.win, p->vh); on = glide.list.on && p->listBar(r, k); show(thumb2, on, r, k, glide.well.x + well.frame.origin.x, glide.well.y + well.frame.origin.y, glide.list, on ? p->layout->list.box->padRect().h : 0); [self slide]; }
+  const bool slid = went != glide.win.at || went2 != glide.list.at, drew = had != tiles->drawn;
+  if (const uint32_t c = p->canvas(); c && c != canvas) { canvas = c; CGColorRef q = CGColorCreateSRGB((c >> 16 & 255) / 255., (c >> 8 & 255) / 255., (c & 255) / 255., 1); base.backgroundColor = q; CGColorRelease(q); }  // shows when the page is pulled past its end
+  if (drew && cover && !p->held() && p->doc && !p->url().empty() && !sv(p->url()).starts_with("about:")) dispatch_async(dispatch_get_main_queue(), ^{ [self uncover]; });
   if (slid || drew) {  // what colour is the page's top edge? The toolbar takes it on.
-    int w = (int)std::lround(p->vw * p->dpr); uint32_t c[5]; for (int i = 0; i < 5; i++) c[i] = tiles->at((int)(w * (.02 + .23 * i)), 2); for (int i = 0; i < 3; i++) if (std::count(c, c + 5, c[i]) >= 3) { if (c[i] >> 24 == 255 && c[i] != topColor) { uint32_t rgb = topColor = c[i]; FTController* a = client->app; dispatch_async(dispatch_get_main_queue(), ^{ [a tint:rgb & 0xffffff]; }); } break; }
+    int w = (int)std::lround(p->vw * p->dpr); uint32_t c[5]; for (int i = 0; i < 5; i++) c[i] = tiles->at((int)(w * (.02 + .23 * i)), 2); uint32_t top = canvas; for (int i = 0; i < 2; i++) if (c[i] >> 24 == 255 && std::count(c, c + 5, c[i]) >= 4) { top = c[i]; break; }  // a picture up there has no one colour: then the page's own
+    if (top && !p->held()) { if (top != topColor) { uint32_t rgb = topColor = top; FTController* a = client->app; dispatch_async(dispatch_get_main_queue(), ^{ [a tint:rgb & 0xffffff]; }); } }
     lastDraw = nowMs(); [self rest];
   }
   client->publish(); [CATransaction commit]; if (more) [self needFrame]; if (!slid && !drew) return;
@@ -190,11 +220,13 @@ static int mods(NSEvent* e) { auto f = e.modifierFlags; return (f & NSEventModif
 - (void)cursorUpdate:(NSEvent*)e { [cur set]; }
 // The pointer's way over the page is passed on when the page has time; only its latest place matters.
 - (void)move:(NSEvent*)e buttons:(int)b { NSPoint p = [self at:e]; { std::lock_guard l(glide.m); glide.mp = p; glide.mb = b; glide.mm = mods(e); if (glide.move) return; glide.move = true; } soon(^{ [self moved]; }); }
-- (void)moved { NSPoint p; int b, m; { std::lock_guard l(glide.m); if (!glide.move) return; glide.move = false; p = glide.mp; b = glide.mb; m = glide.mm; } client->page->mouseMove(p.x, p.y, b, m); }
+- (void)moved { NSPoint p; int b, m; { std::lock_guard l(glide.m); if (!glide.move) return; glide.move = false; p = glide.mp; b = glide.mb; m = glide.mm; } client->page->mouseMove(p.x, p.y, b, m); std::lock_guard l(glide.m); [self guess]; }
+// What would scrolling move from where the pointer is? With that known beforehand, the first movement need not wait for the page. Needs the page held and `glide` locked.
+- (void)guess { auto& g = glide; g.near = g.mp; g.would = client->page->wheelWould(g.mp.x, g.mp.y); }
 - (void)mouseMoved:(NSEvent*)e { [self move:e buttons:0]; }
 - (void)mouseDragged:(NSEvent*)e { [self move:e buttons:1]; }
 - (void)mouseExited:(NSEvent*)e { soon(^{ [self moved]; self->client->page->mouseLeave(); }); }
-- (void)mouseDown:(NSEvent*)e { [self.window makeFirstResponder:self]; if (marked) [self unmarkText]; if (e.modifierFlags & NSEventModifierFlagControl) { [self rightMouseDown:e]; return; } NSPoint p = [self at:e]; if (auto g = self.page) { [self moved]; g->mouseDown(p.x, p.y, 0, (int)e.clickCount, mods(e)); client->publish(); } }
+- (void)mouseDown:(NSEvent*)e { { std::lock_guard l(glide.m); glide.coast.left = 0; } [self.window makeFirstResponder:self]; if (marked) [self unmarkText]; if (e.modifierFlags & NSEventModifierFlagControl) { [self rightMouseDown:e]; return; } NSPoint p = [self at:e]; if (auto g = self.page) { [self moved]; g->mouseDown(p.x, p.y, 0, (int)e.clickCount, mods(e)); client->publish(); } }
 - (void)mouseUp:(NSEvent*)e { NSPoint p = [self at:e]; if (auto g = self.page) { [self moved]; g->mouseUp(p.x, p.y, 0, (int)e.clickCount, mods(e)); client->publish(); } }
 - (BOOL)wantsScrollEventsForSwipeTrackingOnAxis:(NSEventGestureAxis)a { return a == NSEventGestureAxisHorizontal; }
 // Two fingers sideways, where the page itself has nothing to scroll that way, goes back or forward.
@@ -206,16 +238,40 @@ static int mods(NSEvent* e) { auto f = e.modifierFlags; return (f & NSEventModif
   return YES;
 }
 - (void)otherMouseDown:(NSEvent*)e { if (e.buttonNumber == 3) TELL(go(-1)); else if (e.buttonNumber == 4) TELL(go(1)); }
-- (void)scrollWheel:(NSEvent*)e { if ([self swipe:e]) return; CGFloat k = e.hasPreciseScrollingDeltas ? 1 : 40; int ph = e.momentumPhase != NSEventPhaseNone ? 3 : e.phase & NSEventPhaseBegan ? 4 : e.phase & (NSEventPhaseEnded | NSEventPhaseCancelled) ? 2 : e.phase != NSEventPhaseNone ? 1 : 0; [self scroll:[self at:e] x:-e.scrollingDeltaX * k / zoom y:-e.scrollingDeltaY * k / zoom mods:mods(e) phase:ph]; }
+- (void)scrollWheel:(NSEvent*)e {
+  if ([self swipe:e]) return; const bool fine = e.hasPreciseScrollingDeltas; int ph = e.momentumPhase != NSEventPhaseNone ? 3 : e.phase & NSEventPhaseBegan ? 4 : e.phase & (NSEventPhaseEnded | NSEventPhaseCancelled) ? 2 : e.phase != NSEventPhaseNone ? 1 : 0; const NSPoint p = [self at:e]; const float dx = -e.scrollingDeltaX / zoom, dy = -e.scrollingDeltaY / zoom;
+  if (fine || client->lessMotion()) { { std::lock_guard l(glide.m); glide.coast.left = 0; } [self scroll:p x:dx * (fine ? 1 : 40) y:dy * (fine ? 1 : 40) mods:mods(e) phase:ph]; return; }
+  if (dx) [self scroll:p x:dx * 40 y:0 mods:mods(e) phase:0]; if (dy) [self coast:dy * 40 goes:0 at:p mods:mods(e)];  // a wheel that clicks: each click is a smooth step
+}
+- (void)coast:(double)by goes:(int)goes at:(NSPoint)p mods:(int)m {
+  { std::lock_guard l(glide.m); Coast& c = glide.coast; if (!c.left || c.goes != goes || (c.left > 0) != (by > 0)) { c.left = 0; c.at = nowMs() - 8; } c.left += by; c.goes = goes; c.p = p; c.mods = m; } [self flow];
+}
+- (void)flow { if (!flowLink) { flowLink = [self displayLinkWithTarget:self selector:@selector(flowing:)]; [flowLink addToRunLoop:NSRunLoop.mainRunLoop forMode:NSRunLoopCommonModes]; } flowLink.paused = NO; }
+// Beat by beat: the rest of a smooth step, and the way back from past the end.
+- (void)flowing:(CADisplayLink*)k {
+  auto& g = glide; const double now = nowMs(); double by = 0; int goes = 0, m = 0; NSPoint p{}; bool more = false;
+  { std::lock_guard l(g.m); Coast& c = g.coast; if (c.left) { by = c.left * (1 - std::exp(-(now - c.at) / 62)); const double px = 1 / g.ps; by = std::copysign(std::max(px, std::round(std::fabs(by) * g.ps) / g.ps), by); if (std::fabs(c.left) <= 2 * px) by = std::copysign(std::max(px, std::round(std::fabs(c.left) * g.ps) / g.ps), c.left); c.left -= by; if (std::fabs(c.left) < px || (c.left > 0) != (by > 0)) c.left = 0; c.at = now; goes = c.goes; p = c.p; m = c.mods; more = c.left != 0; }
+    if (goes) { Slide& s = goes == 1 ? g.win : g.list; Wheel w{p, 0, 0, 0, 0, 0, g.spot, (float)by, goes}; if (s.on) { const long at = s.at + s.sent - s.done, to = std::clamp<long>(at + std::lround(by * g.ps), std::min(s.least, s.at), std::max(s.most, s.at)); w.by = (to - at) / g.ps; w.ahead = goes; s.sent += to - at; if (to == at) c.left = 0, more = false; } if (w.by) g.wheels.push_back(w); }
+    if (g.pull.goes && g.pull.free) { if (now - g.pull.t0 > 40 && std::fabs(g.pull.shown(g.win.high, now)) < .5) g.pull = {}; else more = true; }
+    [CATransaction begin]; [CATransaction setDisableActions:YES]; [self slide]; [CATransaction commit]; }
+  if (goes && by) [self needFrame]; else if (by) [self scroll:p x:0 y:by mods:m phase:0]; if (!more) k.paused = YES;
+}
 - (void)scroll:(NSPoint)p x:(float)dx y:(float)dy mods:(int)m phase:(int)ph {
-  auto& g = glide; dy = std::round(dy * g.ps) / g.ps; dx = std::round(dx * g.ps) / g.ps; if (ph == 1 && began) ph = 4; began = ph == 4 && !dx && !dy; if (!dx && !dy && ph != 2) return;  // a swipe starts with its first movement
-  const double now = nowMs();
-  { std::lock_guard l(g.m);
-    // Does this scroll the window? The page has the last word; until it says otherwise, the same place scrolls the same thing as just before.
-    if (now - g.when > 3000 || std::fabs(p.x - g.where.x) + std::fabs(p.y - g.where.y) > 6) { g.window = false; g.spot++; g.where = p; } g.when = now; const bool ahead = g.window && g.simple && dy && !m && std::fabs(dy) > std::fabs(dx);
-    if (ahead) { g.sent += std::lround(dy * g.ps); [CATransaction begin]; [CATransaction setDisableActions:YES]; [self slide]; [CATransaction commit]; }
-    if (!g.wheels.empty() && g.wheels.back().phase == ph && g.wheels.back().mods == m && g.wheels.back().ahead == ahead && g.wheels.back().spot == g.spot && ph != 2 && ph != 4) { Wheel& w = g.wheels.back(); w.dx += dx; w.dy += dy; w.p = p; } else g.wheels.push_back({p, dx, dy, m, ph, ahead, g.spot}); }
-  [self needFrame];
+  auto& g = glide; dy = std::round(dy * g.ps) / g.ps; dx = std::round(dx * g.ps) / g.ps; if (ph == 1 && began) ph = 4; began = ph == 4 && !dx && !dy; const double now = nowMs();
+  if (!dx && !dy && ph != 2) { if (began) { std::lock_guard l(g.m); g.deaf = false; if (g.pull.free) g.pull.hold(g.pull.goes == 2 ? g.list.high : g.win.high, now); } return; }  // a swipe starts with its first movement; fingers put down catch what springs back
+  bool spring = false;
+  { std::lock_guard l(g.m); if (ph == 3 && g.deaf) return; if (ph != 3) g.deaf = false;
+    // What does this scroll? The page has the last word; until it says otherwise, the same place scrolls the same thing as just before.
+    const bool near = std::fabs(p.x - g.near.x) + std::fabs(p.y - g.near.y) < 3, moved = now - g.when > 3000 || std::fabs(p.x - g.where.x) + std::fabs(p.y - g.where.y) > 6; if (moved || (ph == 4 && near)) { g.goes = !near ? 0 : dy < 0 ? g.would & 3 : dy > 0 ? g.would >> 2 : 0; g.spot++; g.where = p; } g.when = now;
+    Slide* s = g.goes == 1 ? &g.win : g.goes == 2 ? &g.list : nullptr; const int ahead = s && s->on && dy && !m && std::fabs(dy) > std::fabs(dx) ? g.goes : 0; float by = dy; Pull& u = g.pull; if (u.goes && u.goes != ahead && ahead) u = {};
+    if (ahead) {
+      const long lo = std::min(s->least, s->at), hi = std::max(s->most, s->at), at = s->at + s->sent - s->done; long d = std::lround(dy * g.ps); const bool soft = stretchy && ph && hi > lo; g.speed = g.speed * .4 + .6 * d * 1000 / std::clamp(now - g.lastD, 4., 40.); g.lastD = now;
+      if (soft && ph != 3 && u.goes) { if (u.free) u.hold(s->high, now); if (u.raw && (u.raw > 0) != (d > 0)) { const long back = std::min<long>(std::labs(d), std::lround(std::fabs(u.raw))); u.raw -= std::copysign((double)back, u.raw); d -= d > 0 ? back : -back; if (std::fabs(u.raw) < 1) u = {}; } else { u.raw += d; d = 0; } }
+      const long to = std::clamp(at + d, lo, hi), past = d - (to - at); if (past && soft) { if (ph == 3) { u = {ahead}; u.let(s->high, now, std::clamp(g.speed, -9000., 9000.)); g.deaf = spring = true; } else { u.goes = ahead; u.raw += past; u.free = false; } }
+      s->sent += to - at; by = (to - at) / g.ps; [CATransaction begin]; [CATransaction setDisableActions:YES]; [self slide]; [CATransaction commit]; }
+    if (ph == 2 && u.goes && !u.free) { u.let(u.goes == 2 ? g.list.high : g.win.high, now, 0); g.deaf = spring = true; }
+    if (!g.wheels.empty() && !g.wheels.back().only && g.wheels.back().phase == ph && g.wheels.back().mods == m && g.wheels.back().ahead == ahead && g.wheels.back().spot == g.spot && ph != 2 && ph != 4) { Wheel& w = g.wheels.back(); w.dx += dx; w.dy += dy; w.by += by; w.p = p; } else g.wheels.push_back({p, dx, dy, m, ph, ahead, g.spot, by, 0}); }
+  if (spring) [self flow]; [self needFrame];
 }
 // Development aid, "pixels-per-tick ticks": scrolls steadily at 120 ticks a second and says how evenly the picture followed, screen refresh by screen refresh.
 - (void)roll:(NSString*)spec {
@@ -223,9 +279,9 @@ static int mods(NSEvent* e) { auto f = e.modifierFlags; return (f & NSEventModif
   if (!rollLink) { rollLink = [self displayLinkWithTarget:self selector:@selector(rolling:)]; [rollLink addToRunLoop:NSRunLoop.mainRunLoop forMode:NSRunLoopCommonModes]; } rollLast = rollWas = rollT; rollEnd = 0; rollMoves = 0; rollLink.paused = NO;
 }
 - (void)rolling:(CADisplayLink*)k {
-  if (!rollN) return; const double now = nowMs(); const int most = rollN->second, due = std::min(most, (int)((now - rollT) * .12) + 1); CGFloat y = planes[0].position.y; bool own; { std::lock_guard l(glide.m); own = !glide.window; } if (own) y -= 1e6 * (frames + 1);  // something inside the page scrolls: count the pictures
-  if (y != rollSeen) { rollMoves++; rollGaps.push_back(now - rollLast); rollLast = now; rollSeen = y; } { std::lock_guard l(glide.m); if (own) ; else if (rollN->first > 0 ? glide.at >= glide.most : glide.at <= 0) { rollEnd += now - rollWas; rollLast = now; } else rollLag = std::max(rollLag, std::fabs((glide.at + glide.sent - glide.done) / glide.points + y)); rollWas = now; }
-  if (due > rollI) { [self scroll:rollAt x:0 y:rollN->first * (due - rollI) mods:0 phase:rollI ? 1 : 4]; rollI = due; return; }
+  if (!rollN) return; const double now = nowMs(); const int most = rollN->second, due = std::min(most, (int)((now - rollT) * .12) + 1); bool own; int goes; { std::lock_guard l(glide.m); goes = glide.goes; own = !goes; } CGFloat y = planes[goes == 2 ? 2 : 0].position.y; if (own) y -= 1e6 * (frames + 1);  // something inside the page scrolls: count the pictures
+  if (y != rollSeen) { rollMoves++; rollGaps.push_back(now - rollLast); rollLast = now; rollSeen = y; } { std::lock_guard l(glide.m); const Slide& s = goes == 2 ? glide.list : glide.win; if (own) ; else if (rollN->first > 0 ? s.at >= s.most : s.at <= s.least) { rollEnd += now - rollWas; rollLast = now; } else rollLag = std::max(rollLag, std::fabs((s.at + s.sent - s.done) / glide.points + y)); rollWas = now; }
+  if (due > rollI) { [self scroll:rollAt x:0 y:rollN->first * (due - rollI) mods:0 phase:rollI ? 1 : 4]; rollI = due; return; } if (rollI < most) return; [self scroll:rollAt x:0 y:0 mods:0 phase:2];
   k.paused = YES; rollN = nullptr; auto g = rollGaps; std::sort(g.begin(), g.end()); auto over = [&](double t) { return (int)(g.end() - std::upper_bound(g.begin(), g.end(), t)); }; double stuck = 0; for (double x : g) stuck += std::max(0., x - 16.7); long sh, wr; { std::lock_guard l(glide.m); sh = glide.shorts; wr = glide.wrong; }
   printf("roll: %.0f ms, picture moved %.0f times/s, still >17ms %d, >33ms %d, >50ms %d, >100ms %d, longest %.0f ms, stuck %.0f ms, furthest behind %.0f px, short of squares %ld, wrong guesses %ld, at the end of the page %.0f ms, screen %.0f/s\n", now - rollT, rollMoves * 1000. / (now - rollT), over(17), over(33), over(50), over(100), g.empty() ? 0 : g.back(), stuck, rollLag, sh, wr, rollEnd, 1 / std::max(.001, k.targetTimestamp - k.timestamp)); fflush(stdout);
 }
@@ -298,9 +354,9 @@ static void keyNames(NSEvent* e, Str& key, Str& code, int& kc) {
 @end
 
 // ---- PageClient: called with the page held, mostly on the engine's thread; whatever touches the window goes to the main one
-static void putMovie(FTView* view, void* key, AVPlayer* pl, facet::Rect r, Fit fit, bool shown, bool front) {
+static void putMovie(FTView* view, void* key, AVPlayer* pl, facet::Rect r, Fit fit, bool shown, int plane) {
   [CATransaction begin]; [CATransaction setDisableActions:YES]; struct End { ~End() { [CATransaction commit]; } } end; auto& m = view->movie; auto it = m.find(key); if (!pl) { if (it != m.end()) { it->second.player = nil; [it->second removeFromSuperlayer]; m.erase(it); } return; }
-  AVPlayerLayer* l = it == m.end() ? nil : it->second; if (!l) { if (!shown) return; l = [AVPlayerLayer playerLayerWithPlayer:pl]; l.actions = @{@"bounds": NSNull.null, @"position": NSNull.null, @"hidden": NSNull.null}; m[key] = l; } if (CALayer* in = view->movies[front]; l.superlayer != in) [in addSublayer:l]; if (l.player != pl) l.player = pl;
+  AVPlayerLayer* l = it == m.end() ? nil : it->second; if (!l) { if (!shown) return; l = [AVPlayerLayer playerLayerWithPlayer:pl]; l.actions = @{@"bounds": NSNull.null, @"position": NSNull.null, @"hidden": NSNull.null}; m[key] = l; } if (CALayer* in = view->movies[plane]; l.superlayer != in) [in addSublayer:l]; if (l.player != pl) l.player = pl;
   CGFloat z = view->zoom; CGRect f = CGRectMake(r.x * z, r.y * z, r.w * z, r.h * z); if (!CGRectEqualToRect(l.frame, f)) l.frame = f; l.videoGravity = fit == Fit::Cover ? AVLayerVideoGravityResizeAspectFill : fit == Fit::Fill ? AVLayerVideoGravityResize : AVLayerVideoGravityResizeAspect; l.hidden = !shown;
 }
 void Client::scheduleFrame() { [view needFrame]; }
@@ -329,9 +385,10 @@ void Client::pickFiles(bool multi, const Str& kinds, std::function<void(std::vec
   [o beginSheetModalForWindow:view.window completionHandler:^(NSModalResponse r) { std::vector<Str> l; if (r == NSModalResponseOK) for (NSURL* u in o.URLs) l.push_back(str(u.path)); soon(^{ cb(l); }); }];
 }
 void Client::popupMenu(const std::vector<Str>& items, int sel, facet::Rect at, std::function<void(int)> cb) { if (!NSThread.isMainThread) { auto l = items; onMain(^{ this->popupMenu(l, sel, at, cb); }); return; } FTView* v = view; NSMenu* m = [NSMenu new]; m.autoenablesItems = NO; for (size_t i = 0; i < items.size(); i++) { NSMenuItem* x = [m addItemWithTitle:ns(items[i]) action:@selector(pick:) keyEquivalent:@""]; x.target = v; x.tag = (NSInteger)i; x.state = (int)i == sel; } v->popupPick = -1; dispatch_async(dispatch_get_main_queue(), ^{ [m popUpMenuPositioningItem:sel >= 0 && sel < m.numberOfItems ? [m itemAtIndex:sel] : nil atLocation:NSMakePoint(at.x * v->zoom, at.y * v->zoom) inView:v]; dispatch_async(dispatch_get_main_queue(), ^{ int k = v->popupPick; soon(^{ cb(k); }); }); }); }
-void Client::placeVideo(void* key, AVPlayer* pl, facet::Rect r, Fit fit, bool shown, bool front) {
-  auto it = spots.find(key); if (!pl) { if (it == spots.end()) return; spots.erase(it); } else { if (it != spots.end()) { Spot& s = it->second; if (s.pl == pl && s.fit == fit && s.shown == shown && s.front == front && s.r.x == r.x && s.r.y == r.y && s.r.w == r.w && s.r.h == r.h) return; } else if (!shown) return; spots[key] = {pl, r, fit, shown, front}; }
-  FTView* v = view; onMain(^{ putMovie(v, key, pl, r, fit, shown, front); });
+bool Client::coast(int goes, float dy) { FTView* v = view; if (!v || isStill) return false; onMain(^{ [v coast:dy goes:goes at:NSZeroPoint mods:0]; }); return true; }
+void Client::placeVideo(void* key, AVPlayer* pl, facet::Rect r, Fit fit, bool shown, int plane) {
+  auto it = spots.find(key); if (!pl) { if (it == spots.end()) return; spots.erase(it); } else { if (it != spots.end()) { Spot& s = it->second; if (s.pl == pl && s.fit == fit && s.shown == shown && s.plane == plane && s.r.x == r.x && s.r.y == r.y && s.r.w == r.w && s.r.h == r.h) return; } else if (!shown) return; spots[key] = {pl, r, fit, shown, plane}; }
+  FTView* v = view; onMain(^{ putMovie(v, key, pl, r, fit, shown, plane); });
 }
 void Client::fullscreen(bool on) { if (!NSThread.isMainThread) { onMain(^{ this->fullscreen(on); }); return; } NSWindow* w = view.window; bool is = w.styleMask & NSWindowStyleMaskFullScreen; if (on && !askedFull) wasFull = is; askedFull = on; w.toolbar.visible = !on; if (testing()) return; if (on ? !is : is && !wasFull) [w toggleFullScreen:nil]; }
 // While a password is being typed, other programs cannot read the keys.
@@ -383,15 +440,17 @@ static NSString* cleanTitle(NSString* t) { NSRange r = [t rangeOfString:@"^\\(\\
   NSString* s = a[2]; for (NSUInteger i = 0; i < s.length; i++) { NSString* c = [s substringWithRange:NSMakeRange(i, 1)]; unsigned short k = [c isEqual:@"<"] ? 51 : [c isEqual:@"|"] ? 36 : 0; if (k) c = k == 51 ? @"\x7f" : @"\r"; for (NSEventType t : {NSEventTypeKeyDown, NSEventTypeKeyUp}) { NSEvent* e = [NSEvent keyEventWithType:t location:p modifierFlags:0 timestamp:0 windowNumber:n context:nil characters:c charactersIgnoringModifiers:c isARepeat:NO keyCode:k]; t == NSEventTypeKeyDown ? [self.view keyDown:e] : [self.view keyUp:e]; } }
 }
 - (void)shot:(NSString*)path { using F = CGImageRef (*)(CGRect, uint32_t, uint32_t, uint32_t); F cap = (F)dlsym(RTLD_DEFAULT, "CGWindowListCreateImage"); CGImageRef i = cap ? cap(CGRectNull, 8, (uint32_t)self.window.windowNumber, 1) : nullptr; if (i) { [[[[NSBitmapImageRep alloc] initWithCGImage:i] representationUsingType:NSBitmapImageFileTypePNG properties:@{}] writeToFile:path atomically:YES]; CGImageRelease(i); } }
+// dispatch_after may be late by a tenth of the wait; steps have to be on time.
+static void onTime(double s, dispatch_block_t f) { dispatch_source_t t = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, DISPATCH_TIMER_STRICT, dispatch_get_main_queue()); dispatch_source_set_timer(t, dispatch_time(0, s * 1e9), DISPATCH_TIME_FOREVER, 0); dispatch_source_set_event_handler(t, ^{ dispatch_source_cancel(t); f(); }); dispatch_resume(t); }
 // FACET_STEPS: one "seconds verb argument" per line. Verbs: click (selector or x,y), js, menu (item title), find, sound, shot, state.
 - (void)steps:(NSString*)all {
   for (NSString* l in [all componentsSeparatedByString:@"\n"]) {
     NSArray* a = [l componentsSeparatedByString:@" "]; if (a.count < 2) continue; NSString *v = a[1], *arg = a.count > 2 ? [l substringFromIndex:[a[0] length] + v.length + 2] : @"";
-    dispatch_after(dispatch_time(0, [a[0] doubleValue] * 1e9), dispatch_get_main_queue(), ^{
+    onTime([a[0] doubleValue], ^{
       Str o; float x = 0, y = 0;
       if ([v isEqual:@"click"]) { if (sscanf(arg.UTF8String, "%f,%f", &x, &y) != 2) { TELL(eval("(()=>{const e=document.querySelector(`" + str(arg) + "`);if(!e)return '';const r=e.getBoundingClientRect();return (r.left+r.width/2)+','+(r.top+r.height/2)})()", &o)); if (sscanf(o.c_str(), "%f,%f", &x, &y) != 2) { printf("no element %s\n", arg.UTF8String); fflush(stdout); return; } } [self typeKeys:[NSString stringWithFormat:@"%f,%f,", x, y]]; }
-      else if ([v isEqual:@"home"]) printf("home %s: %s\n", arg.UTF8String, isHome(str(arg)) ? "yes" : "no"); else if ([v isEqual:@"js"]) { TELL(eval(str(arg), &o)); printf("%s\n", o.c_str()); } else if ([v isEqual:@"menu"]) { __block NSMenuItem* hit = nil; __block __weak void (^walk_)(NSMenu*); void (^walk)(NSMenu*); walk_ = walk = ^(NSMenu* m) { [m update]; for (NSMenuItem* i in m.itemArray) { if ([i.title isEqual:arg]) hit = i; if (i.submenu) walk_(i.submenu); } }; walk(NSApp.mainMenu); printf("menu %s: %s\n", arg.UTF8String, !hit ? "missing" : hit.enabled ? "done" : "greyed"); if (hit.enabled) [NSApp sendAction:hit.action to:hit.target from:hit]; } else if ([v isEqual:@"find"]) { [self showFind:nil]; self->findField_.stringValue = arg; [self findNow:0]; printf("find %s: %s\n", arg.UTF8String, self->findCount_.stringValue.UTF8String); } else if ([v isEqual:@"roll"]) [self.view roll:arg]; else if ([v isEqual:@"sound"]) printf("sound: %s\n", meterRead().c_str()); else if ([v isEqual:@"shot"]) [self shot:arg];
-      else if ([v isEqual:@"state"]) { task_vm_info_data_t vi{}; mach_msg_type_number_t n = TASK_VM_INFO_COUNT; task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&vi, &n); rusage ru{}; getrusage(RUSAGE_SELF, &ru); malloc_statistics_t ms{}; malloc_zone_statistics(malloc_default_zone(), &ms); printf("memory %.1f MB (engine %.1f in use, JavaScript and system the rest) peak %.1f MB, cpu %.2f s\n", vi.phys_footprint / 1048576., ms.size_in_use / 1048576., vi.ledger_phys_footprint_peak / 1048576., ru.ru_utime.tv_sec + ru.ru_stime.tv_sec + (ru.ru_utime.tv_usec + ru.ru_stime.tv_usec) / 1e6); } if ([v isEqual:@"state"]) if (auto held_ = self.page) printf("window %s, %s, frames %ld, tiles %.1f MB, link %s\n", self.view->covered ? "covered" : "visible", NSApp.isActive ? "active" : "inactive", self.view->frames.load(), self.view->tiles->bytes() / 1048576., self.view->link.paused ? "paused" : "running");
+      else if ([v isEqual:@"home"]) printf("home %s: %s\n", arg.UTF8String, isHome(str(arg)) ? "yes" : "no"); else if ([v isEqual:@"js"]) { TELL(eval(str(arg), &o)); printf("%s\n", o.c_str()); } else if ([v isEqual:@"menu"]) { __block NSMenuItem* hit = nil; __block __weak void (^walk_)(NSMenu*); void (^walk)(NSMenu*); walk_ = walk = ^(NSMenu* m) { [m update]; for (NSMenuItem* i in m.itemArray) { if ([i.title isEqual:arg]) hit = i; if (i.submenu) walk_(i.submenu); } }; walk(NSApp.mainMenu); printf("menu %s: %s\n", arg.UTF8String, !hit ? "missing" : hit.enabled ? "done" : "greyed"); if (hit.enabled) [NSApp sendAction:hit.action to:hit.target from:hit]; } else if ([v isEqual:@"find"]) { [self showFind:nil]; self->findField_.stringValue = arg; [self findNow:0]; printf("find %s: %s\n", arg.UTF8String, self->findCount_.stringValue.UTF8String); } else if ([v isEqual:@"roll"]) [self.view roll:arg]; else if ([v isEqual:@"pull"]) { FTView* w = self.view; NSPoint c{w.bounds.size.width / 2, w.bounds.size.height / 2}; const float d = arg.floatValue; for (int i = 0; i < 12; i++) [w scroll:c x:0 y:d / 12 mods:0 phase:i ? 1 : 4]; if ([arg hasSuffix:@"!"]) [w scroll:c x:0 y:0 mods:0 phase:2]; } else if ([v isEqual:@"click-wheel"]) { FTView* w = self.view; [w coast:arg.doubleValue goes:0 at:NSMakePoint(w.bounds.size.width / 2, w.bounds.size.height / 2) mods:0]; } else if ([v isEqual:@"key"]) { FTView* w = self.view; Str k = str(arg); auto p = w.page; if (p) p->key(true, k, k, 0, 0, false); } else if ([v isEqual:@"at"]) { FTView* w = self.view; std::lock_guard l(w->glide.m); const int g = w->glide.goes == 2 ? 2 : 0; const Slide& q = g ? w->glide.list : w->glide.win; printf("at %s: %d, off by %.0f\n", arg.UTF8String, q.at, -w->planes[g].position.y * w->glide.points - q.at); } else if ([v isEqual:@"sound"]) printf("sound: %s\n", meterRead().c_str()); else if ([v isEqual:@"shot"]) [self shot:arg];
+      else if ([v isEqual:@"state"]) { task_vm_info_data_t vi{}; mach_msg_type_number_t n = TASK_VM_INFO_COUNT; task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&vi, &n); rusage ru{}; getrusage(RUSAGE_SELF, &ru); malloc_statistics_t ms{}; malloc_zone_statistics(malloc_default_zone(), &ms); printf("memory %.1f MB (engine %.1f in use, JavaScript and system the rest) peak %.1f MB, cpu %.2f s\n", vi.phys_footprint / 1048576., ms.size_in_use / 1048576., vi.ledger_phys_footprint_peak / 1048576., ru.ru_utime.tv_sec + ru.ru_stime.tv_sec + (ru.ru_utime.tv_usec + ru.ru_stime.tv_usec) / 1e6); } if ([v isEqual:@"state"]) if (auto held_ = self.page) printf("window %s, %s, frames %ld, tiles %.1f MB (%d %d %d %d), link %s\n", self.view->covered ? "covered" : "visible", NSApp.isActive ? "active" : "inactive", self.view->frames.load(), self.view->tiles->bytes() / 1048576., self.view->tiles->held(0), self.view->tiles->held(1), self.view->tiles->held(2), self.view->tiles->held(3), self.view->link.paused ? "paused" : "running");
       fflush(stdout); });
   }
 }

@@ -39,7 +39,7 @@ Automated tests never sign in. Stages 3-7 are tested on fixtures and public page
 Facet keeps a local compatibility log for that (missing APIs and script errors; no page content, cookies or messages).
 
 ## Status (30 December 2026)
-Checked with `tests/run.sh --live`: all 47 pass. Memory-checked (AddressSanitizer) runs of the offline checks found no memory errors.
+Checked with `tests/run.sh --live`: all 52 pass. Memory-checked (AddressSanitizer) runs of the offline checks found no memory errors.
 
 | Area | State |
 | --- | --- |
@@ -82,9 +82,14 @@ Measured on a real signed-in feed, 9,600 px in 8 seconds on a 60 Hz display:
 - `src/tiles`: the page is drawn into squares that stay as they are while it scrolls. What is fixed or stuck to the window sits on a plane in front. Squares ahead of the scroll are drawn early.
 - `src/loop`: the engine has its own thread, so scripts and layout no longer hold up the window. One lock guards the page: the engine holds it while it works, and the window takes it to pass on a click or a key. The window never touches the page without it.
 - Scrolling (`Glide` in `app/app.mm`): the window slides the squares at once and sends the distance on; the page catches up. It only does so where the page has said that the gesture scrolls the window, and never further than what is drawn.
-- Scrollers inside the page (chats, side lists) still move at the page's pace: 59 times a second on a calm page, 45 on one that is busy a third of the time.
+- Scrollers inside the page (chats, side lists): the one under the pointer gets a plane of its own, between what lies under it and what covers it, and slides like the page does. On the test chat with scripts busy a third of the time, the picture moves 60 times a second (before: 44) and stands still for 0.02 to 0.04 of 2.5 seconds (before: 0.6). Not yet measured on real Facebook chats.
+- A list keeps the page's pace where it cannot be taken apart safely: one that snaps, one inside a see-through or cut group, or one with a layer above what covers it. The compatibility log says which reason applied, without any content.
+- When older messages are added above, the list's plane is moved instead of being drawn again.
+- An open chat costs about 14 MB more in squares at rest, and about 35 MB more while it scrolls.
+- Known compromise: a strip up to 16 px thick over a list, such as a header's shadow, is always drawn in front of it.
+- Past its end, what scrolls gives way and springs back (unless that is turned off for the Mac). Keys and clicking mouse wheels scroll in smooth steps.
 - Repainting: style changes that show nothing repaint nothing, a box that only grew is repainted at its edge, and boxes with nothing to draw are skipped.
-- Checks: `app-smooth` (a page busy 100 of every 160 ms), `app-chat`, `app-keys`. The thread checker (`-fsanitize=thread`) found no race in the app's own work on the mock's feed, chat and reels.
+- Checks: `app-smooth` (a page busy 100 of every 160 ms), `app-chat` (a busy chat), `app-ends`, `app-keys`, and `lists-*`: random changes in and around lists, each frame compared with a full repaint. The thread checker (`-fsanitize=thread`) found no race in the app's own work on the mock's feed, chat and reels.
 - Waiting at the end of the feed is Facebook's server sending the next posts. Partial answers reach the page as they arrive.
 
 ## What blocked encrypted chats (2026-12-30)

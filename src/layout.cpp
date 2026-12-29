@@ -113,7 +113,8 @@ void Layout::link(Box* b, Box* cbAbs, Box* cbFixed, Box* ctx, Box* clip) {
   b->ctx = ctx;
   if (own && b->outOfFlow()) abs_.push_back(b);
   if (own && s.position == Position::Sticky) sticky_.push_back(b);
-  if (own && ctx && (s.positioned() || s.stacking() || (s.z != 0 && !s.zAuto && b->flexItem))) ctx->layers.push_back(b);
+  if (own && std::any_of(s.bgLayers.begin(), s.bgLayers.end(), [](auto& l) { return l.fixed; })) washes.push_back(b);
+  if (own && ctx && (s.positioned() || s.stacking() || (!s.zAuto && b->flexItem))) { ctx->layers.push_back(b); b->layered = true; }
   Box* myClip = own && s.clips() && b->kind == Box::Block && b != root_ ? b : b->clip;
   bool tf = own && (s.hasTransform() || !s.filter.empty() || s.willChange || s.backdrop);
   Box* nAbs = own && (s.positioned() || tf) ? b : cbAbs;
@@ -923,7 +924,7 @@ void Layout::layoutAbs(Box* b) {
 // ---------------------------------------------------------------- driver
 void Layout::clear() {
   for (auto& b : pool_) if (b.node && !b.pseudo && b.node->box == &b) b.node->box = nullptr;
-  pool_.clear(); root_ = nullptr; abs_.clear(); sticky_.clear();
+  pool_.clear(); root_ = nullptr; abs_.clear(); sticky_.clear(); washes.clear(); list.box = nullptr; list.rides.clear(); owner_ = nullptr;
   for (auto l = std::move(held_); Node* n : l) n->deref();
 }
 void Layout::run(float W, float H) {
@@ -976,7 +977,7 @@ void Layout::position(Box* b) {
     if (p->scroller() && p != root_) { bx -= p->el()->scrollX; by -= p->el()->scrollY; }
   } else if (s.position != Position::Fixed) { bx = -scrollX; by = -scrollY; }
   if (b->kind == Box::Inline && !b->pos) {}
-  b->ax = bx + b->x; b->ay = by + b->y;
+  b->ax = bx + b->x; b->ay = by + b->y; b->rides = b->pos && list.want && (b->pos->rides || (b->pos->node == list.want && !b->pos->pseudo)); b->held = 0;
   bool held = false;
   if (b->pseudo != 3) {
     if (s.position == Position::Relative) {
@@ -989,7 +990,7 @@ void Layout::position(Box* b) {
       float t = s.inset[0].resolve(port.h), bt = s.inset[2].resolve(port.h);
       if (c) { float lo = c->ay + c->innerY() - ((c->scroller() && c != root_) ? c->el()->scrollY : 0), hi = ((c->scroller() && c != root_) ? c->ay - c->el()->scrollY + c->ch : c->ay + c->h - c->b[2] - c->p[2]) - b->h - b->m[2];
         if (def(t)) b->ay = std::max(b->ay, std::min(port.y + t, std::max(hi, b->ay))); if (def(bt)) b->ay = std::min(b->ay, std::max(port.y + port.h - bt - b->h, std::min(lo, b->ay)));
-        held = !sc && ((def(t) && b->ay == port.y + t) || (def(bt) && b->ay == port.y + port.h - bt - b->h)); }
+        held = (def(t) && b->ay == port.y + t) || (def(bt) && b->ay == port.y + port.h - bt - b->h); if (sc && sc->node == list.want && !sc->pseudo && (def(t) || def(bt))) b->held = held ? 2 : 1; held &= !sc; }
     }
     auto tr = [&](const TOp& o) { b->ax += o.x.orZero(b->w); b->ay += o.y.orZero(b->h); };
     if (s.hasTranslate) tr(s.translate);
@@ -1005,7 +1006,7 @@ void Layout::position(Box* b) {
   b->esc = {};
   for (Box* k : b->kids) {
     if (k->kind == Box::Text) continue;
-    position(k); if (!k->inXf && (k->vis.x + k->vis.w <= -scrollX || k->vis.y + k->vis.h <= -scrollY)) continue;  // left of or above the page, where hidden labels are kept: nobody can scroll there
+    position(k); if (!k->inXf && !k->clip && (k->vis.x + k->vis.w <= -scrollX || k->vis.y + k->vis.h <= -scrollY)) continue;  // left of or above the page, where hidden labels are kept: nobody can scroll there
     const Rect& e = k->outOfFlow() ? k->vis : k->esc;
     if (!(s.clips() && b->kind == Box::Block && b != root_) || (k->outOfFlow() && k->clip != b)) b->ink.unite(k->vis); else if (!e.empty() && !k->outOfFlow()) b->ink.unite(e);
     if (!e.empty()) { if (b->esc.empty()) b->esc = e; else b->esc.unite(e); }
@@ -1057,41 +1058,83 @@ void Layout::updatePositions() {
   if (!root_) return;
   position(root_); atX = scrollX; atY = scrollY; sortPlanes();
 }
-// ---------------------------------------------------------------- the two planes
+// ---------------------------------------------------------------- the planes
 // What a box itself, or its whole flow without the layers inside, puts on screen: whether that touches what stays put (`hit`), or where it is (`out`).
-void Layout::inked(const Box* b, bool flow, std::vector<Rect>* out, bool& hit) {
+void Layout::inked(const Box* b, bool flow, std::vector<Rect>* out, bool& hit, const Rect* cut) {  // cut: a box around it shows only this part
   if (hit || b->kind == Box::Text) return;
   if (b->kind == Box::Inline) { Rect r = screenInk(b); if (r.empty()) return; r = {r.x - b->soft, r.y - b->soft, r.w + 2 * b->soft, r.h + 2 * b->soft}; if (out) out->push_back(r); else for (const Rect& c : cover_) hit |= c.intersects(r); return; }  // its text and edges are kept by the block around it
   float m[6]; const bool turned = b->inXf || xform(b, m); if (!out) { Rect k = toScreen(b, b->vis); k = {k.x - b->soft, k.y - b->soft, k.w + 2 * b->soft, k.h + 2 * b->soft}; if (std::none_of(cover_.begin(), cover_.end(), [&](const Rect& r) { return r.intersects(k); })) return; }
-  auto add = [&](Rect r) { if (r.empty()) return; if (turned) r = toScreen(b, r, true); if (b->soft) r = {r.x - b->soft, r.y - b->soft, r.w + 2 * b->soft, r.h + 2 * b->soft}; if (out) out->push_back(r); else for (const Rect& c : cover_) if (c.intersects(r)) { hit = true; return; } };
+  auto add = [&](Rect r) { if (cut && !turned) r = r.inter(*cut); if (r.empty()) return; if (turned) r = toScreen(b, r, true); if (b->soft) r = {r.x - b->soft, r.y - b->soft, r.w + 2 * b->soft, r.h + 2 * b->soft}; if (out) out->push_back(r); else for (const Rect& c : cover_) if (c.intersects(r)) { hit = true; return; } };
   auto draws = [](const Box& k) { const Style& s = *k.s; return s.visible && (s.bg.a() || !s.bgLayers.empty() || !s.shadows.empty() || s.outlineS || k.edgeW() + k.edgeH() - k.p[0] - k.p[1] - k.p[2] - k.p[3] > 0); };
   const float g = reach(*b->s); if (b->kind != Box::Inline && b->pseudo != 3 && (b->kind == Box::Replaced ? b->s->visible : draws(*b))) add({b->ax - g, b->ay - g, b->w + 2 * g, b->h + 2 * g});
   if (!b->text.empty()) add({b->ax - 40, b->ay, 40, 40});
-  for (auto& f : b->frags) if (f.k == Frag::Text ? f.s && f.box->s->visible : f.k == Frag::BoxRect && draws(*f.box)) { float q = f.k == Frag::Text ? 3 + f.box->s->fontSize * .5f : reach(*f.box->s); add({b->ax + f.x - q, b->ay + f.y - q, f.w + 2 * q, f.h + 2 * q}); }
-  for (const Box* k : b->kids) if (!flow || k->kind == Box::Text || k->pseudo == 3 || !(k->s->positioned() || k->s->stacking() || (!k->s->zAuto && k->flexItem))) inked(k, flow, out, hit);
+  for (auto& f : b->frags) if (f.k == Frag::Text ? f.s && f.box->s->visible : f.k == Frag::BoxRect && draws(*f.box)) { float q = f.k == Frag::Text ? 3 + f.box->s->fontSize * .5f : reach(*f.box->s); const float v = f.k == Frag::Text ? 3 : q; add({b->ax + f.x - q, b->ay + f.y - v, f.w + 2 * q, f.h + 2 * v}); }
+  Rect in; const Rect* mine = cut; if (b->kind == Box::Block && b != root_ && b->pseudo != 3 && b->s->clips() && !turned) { in = cut ? cut->inter(b->padRect()) : b->padRect(); mine = &in; }
+  for (const Box* k : b->kids) if (!flow || k->kind == Box::Text || k->pseudo == 3 || !(k->s->positioned() || k->s->stacking() || (!k->s->zAuto && k->flexItem))) inked(k, flow, out, hit, k->outOfFlow() && k->clip != b ? nullptr : mine);
 }
-void Layout::note(const Box* b, uint8_t kind) { Rect v = screenInk(b); pins[(uintptr_t)b->node + b->pseudo] = {{v.x + scrollX, v.y + scrollY, v.w, v.h}, v, kind}; }
-// Walks the layers in painting order. Whatever comes after something that stays put, and covers it, has to be drawn in front of it too.
-bool Layout::sortLayers(Box* c) {
-  const Rect view{0, 0, vw, vh}; bool any = false;
+void Layout::note(const Box* b, uint8_t kind) { Rect v = screenInk(b); pins[(uintptr_t)b->node + b->pseudo] = {toPlane(v, OnPage), v, toPlane(v, OnList), kind, b->plane}; }
+bool radii(const Style& s, Rect r, float q[4], float inset);  // in paint.mm
+// Can the wanted list be drawn on a plane of its own? If not, says why.
+const char* Layout::fitList() {
+  Element* e = list.want; Box* b = e ? e->box : nullptr; if (!b) return "none"; const Rect pad = b->padRect(), view{0, 0, vw, vh}; auto roll = [](Overflow o) { return o == Overflow::Auto || o == Overflow::Scroll; };
+  if (!b->scroller() || b == root_ || !roll(b->s->oy) || b->ch <= pad.h + 1) return "nothing to scroll"; if (b->s->snapAxis) return "snaps"; if (pad.w < 60 || pad.h < 60 || pad.h > vh * 1.5f) return "size"; float m[6]; if (b->inXf || xform(b, m) || b->soft) return "turned or blurred"; if (!b->s->visible) return "hidden";
+  Rect see = pad; owner_ = nullptr; std::vector<Rect> was = std::move(cover_);
+  struct Back { std::vector<Rect>&a, &b; ~Back() { a = std::move(b); } } back{cover_, was};
+  for (Box* c = b->clip; c && c != root_; c = c->clip) see = see.inter(c->padRect()); if (see.inter(view).empty()) return "out of view"; cover_ = {{see.x + 4, see.y + 4, see.w - 8, see.h - 8}};
+  for (Box *a = b, *under = nullptr; a && a != root_; under = a, a = a->parent) {
+    const Style& s = *a->s; if (a->kind != Box::Block) return "in a line of text"; if (a->pseudo != 3 && (s.opacity < 1 || !s.filter.empty() || s.masked() || s.clipShape || !s.clipPathUrl.empty())) return "in a see-through or cut group";
+    if (owner_) continue; if (a->layered) owner_ = a; else if (a->parent) { Box* p = a->parent; if (p->inlineCtx) return "in a line of text"; bool past = false, hit = false; for (Box* k : p->kids) { if (past && k->kind != Box::Text && !k->layered) inked(k, true, nullptr, hit); past |= k == a; } if (hit) return "covered by what follows it"; } }
+  if (!owner_) owner_ = root_;
+  // Rounded corners, its own or those of a box around it, that cut into it.
+  list.round = 0; list.corners = 0; for (Box* c = b; c && c != root_; c = c->clip) { float q[4]; if (!radii(*c->s, c->rect(), q, std::max(c->b[0], c->b[3]))) continue; Rect p = c->padRect(); float cut = 0; uint8_t on = 0;
+    for (int i = 0; i < 4; i++) { const float R = q[i]; if (R <= 0) continue; const bool right = i == 1 || i == 2, low = i > 1; float dx = right ? p.x + p.w - see.x - see.w : see.x - p.x, dy = low ? p.y + p.h - see.y - see.h : see.y - p.y; if (dx >= R || dy >= R || hypotf(R - dx, R - dy) <= R + .3f) continue; if (cut && std::fabs(cut - R) > .1f) return "uneven corners"; cut = R; on |= 1 << i; }
+    if (!on) continue; if (list.corners) return "corners within corners"; list.corners = on; list.round = cut; list.rim = p; }
+  list.see = see; auto R = [&](float v) { return std::round(v * dpr) / dpr; }; list.x = e->scrollX - R(pad.x); list.y = e->scrollY - R(pad.y) - list.by; return nullptr;
+}
+// Walks the layers in painting order. Whatever comes after something that stays put, or after the list, and covers it, has to be drawn in front of it too.
+// up: they lie in a group in front that has to be drawn in parts, because the list is in it. Says whether some lie on another plane than the page.
+bool Layout::sortLayers(Box* c, bool up) {
+  const Rect view{0, 0, vw, vh}; bool any = false, flow = false; Box* L = list.box;
   std::function<bool(const Box*)> holds = [&](const Box* b) { for (const Box* l : b->layers) if (l->stuck == 1 || holds(l)) return true; return false; };
-  auto cover = [&](const Box* l) { bool no = false; std::vector<Rect> v; inked(l, false, &v, no); for (Rect r : v) { r = r.inter(view); if (r.empty()) continue; bool in = false; for (Rect& q : cover_) { Rect u = q; u.unite(r); if (u.w * u.h <= (q.w * q.h + r.w * r.h) * 1.02f) { q = u; in = true; break; } } if (!in) cover_.push_back(r); } if (cover_.size() > 48) { Rect u; for (Rect& q : cover_) u.unite(q); cover_ = {u}; } };
+  std::function<void(Box*, uint8_t)> put = [&](Box* b, uint8_t p) { b->plane = p; b->space = p == OnList ? 2 : b->stuck == 1 || (L && b->held == 2) ? 1 : 0; b->mixed = false; for (Box* l : b->layers) put(l, p); };
+  std::function<bool(const Box*)> loose = [&](const Box* b) { for (const Box* l : b->layers) if (!l->rides || l->held || loose(l)) return true; return false; };
+  auto has = [&](const Box* l) { if (!L || seen_) return false; for (const Box* o = owner_; o; o = o->ctx == o ? nullptr : o->ctx) if (o == l) return true; return false; };
+  auto cover = [&](const Box* l) { bool no = false; std::vector<Rect> v; inked(l, false, &v, no); for (Rect r : v) { r = r.inter(view); if (r.empty()) continue; if (L && seen_) if (Rect o = r.inter(list.see); !o.empty()) over_.push_back(o); bool in = false; for (Rect& q : cover_) { Rect u = q; u.unite(r); if (u.w * u.h <= (q.w * q.h + r.w * r.h) * 1.02f) { q = u; in = true; break; } } if (!in) cover_.push_back(r); } if (cover_.size() > 48) { Rect u; for (Rect& q : cover_) u.unite(q); cover_ = {u}; } };
+  auto passed = [&] { seen_ = true; list.before = list.rides.size(); cover_.push_back(list.see); any = true; };
   for (Box* l : c->layers) {
-    const Style& s = *l->s; const bool own = s.stacking() || (!s.zAuto && l->flexItem); float m[6]; l->lift = 0;
-    if (l->stuck == 1) { bool cut = false; for (Box* k = l->clip; k && !cut; k = k->clip) if (k->stuck != 1 && k != root_) { Rect a = l->vis.inter(view), b = a.inter(k->padRect()); cut = !a.empty() && (b.w < a.w || b.h < a.h); }  // the edge that cuts it off moves
-      note(l, cut ? 3 : 1); if (cut) lifts.push_back(screenInk(l)); cover(l); continue; }
-    if (l->stuck == 2) note(l, 2);
-    const bool whole = own && (s.opacity < 1 || !s.filter.empty() || s.masked() || s.clipShape || xform(l, m));  // such a group cannot be drawn in two parts
-    bool hit = whole && holds(l); if (!hit && !cover_.empty()) inked(l, true, nullptr, hit);
-    if (!hit && own && sortLayers(l)) { any = true; hit = whole; }
-    if (hit) { any = true; l->lift = pinGen_; note(l, 3); lifts.push_back(screenInk(l)); cover(l); }
+    const Style& s = *l->s; if (!flow && s.z >= 0) { flow = true; if (L && c == owner_ && !seen_) passed(); }
+    const bool own = s.stacking() || (!s.zAuto && l->flexItem); float m[6];
+    if (L && l->rides && l->held != 2) {
+      if (!seen_ && c != L) bad_ = "a layer under it"; if (loose(l)) bad_ = "something in a layer of it stays put";
+      for (const Rect& r : over_) if (std::min(r.w, r.h) > 16) bad_ = "a layer over what covers it"; if (bad_) return true; put(l, OnList); list.rides.push_back(l); any = true; continue; }
+    const bool in = has(l), whole = own && (s.opacity < 1 || !s.filter.empty() || s.masked() || s.clipShape || xform(l, m));  // such a group cannot be drawn in two parts
+    if (l->stuck == 1 || up || (L && l->held == 2)) {
+      bool cut = false; if (l->stuck == 1) for (Box* k = l->clip; k && !cut; k = k->clip) if (k->stuck != 1 && k != root_) { Rect a = l->vis.inter(view), b = a.inter(k->padRect()); cut = !a.empty() && (b.w < a.w || b.h < a.h); }  // the edge that cuts it off moves
+      put(l, L && !seen_ ? Under : Front); note(l, cut || l->stuck != 1 ? 3 : 1); if (cut || l->stuck != 1) lifts.push_back({screenInk(l), l->plane}); any = true; cover(l); if (!in) continue;
+      if (own) sortLayers(l, l->stuck != 1); else if (l == owner_) passed(); if (bad_) return true; l->mixed = true; continue; }
+    l->plane = OnPage; l->space = 0; l->mixed = false; if (l->stuck == 2) note(l, 2);
+    bool hit = whole && holds(l); if (!hit && !cover_.empty()) inked(l, true, nullptr, hit); if (in && !hit) for (const Rect& r : cover_) hit |= r.intersects(list.see);
+    if (hit && in) { put(l, Under); note(l, 3); lifts.push_back({screenInk(l), Under}); cover(l); any = true; if (own) sortLayers(l, true); else if (l == owner_) passed(); if (bad_) return true; l->mixed = true; continue; }
+    if (!hit && own && sortLayers(l, false)) { any = true; hit = whole; l->mixed = true; } else if (l == owner_ && !seen_ && L) { passed(); l->mixed = true; } if (bad_) return true;
+    if (hit) { any = true; put(l, L && !seen_ ? Under : Front); note(l, 3); lifts.push_back({screenInk(l), l->plane}); cover(l); }
   }
+  if (!flow && L && c == owner_ && !seen_) passed();
   return any;
 }
+// What is not a layer lies where the box around it does.
+void Layout::spread(Box* b, uint8_t plane, uint8_t space) { if (b->layered) { plane = b->plane; space = b->space; } else { b->plane = plane; b->space = space; b->mixed = false; } if (b == list.box) { plane = OnList; space = 2; } for (Box* k : b->kids) spread(k, plane, space); }
 void Layout::sortPlanes() {
-  pins.clear(); lifts.clear(); cover_.clear(); ++pinGen_; if (doc_->fullscreen) return;
-  for (Box* b : sticky_) if (!b->stuck) note(b, 0);
-  for (Box& b : pool_) if (b.stuck == 1) { sortLayers(root_); break; }
+  if (list.want != list.on) list.by = 0; auto turn = [&] { Element* now = list.box ? list.want : nullptr; if (now != list.on) { list.on = now; list.gen++; } if (!now) list.by = 0; };
+  pins.clear(); lifts.clear(); list.box = nullptr;
+  if (doc_->fullscreen) { for (Box& b : pool_) b.plane = Front, b.space = 1, b.mixed = false; flat_ = false; turn(); return; }
+  bool fixed = false; for (Box& b : pool_) if (b.stuck == 1) { fixed = true; break; }
+  if (list.want) { bad_ = fitList(); if (!bad_) list.box = list.want->box; list.why = bad_ ? bad_ : ""; }
+  for (int again = 0; again < 2; again++) {
+    pins.clear(); lifts.clear(); cover_.clear(); over_.clear(); list.rides.clear(); list.before = 0; seen_ = false; bad_ = nullptr; root_->plane = root_->space = 0;
+    if (!fixed && !list.box) break; sortLayers(root_, false); if (!bad_) break; list.box = nullptr; list.why = bad_; }
+  turn();
+  if (const bool flat = !fixed && !list.box; !flat || !flat_) { if (flat) for (Box& b : pool_) b.plane = b.space = 0, b.mixed = false; else spread(root_, OnPage, 0); flat_ = flat; }
+  for (Box* b : sticky_) if ((b->stuck != 1 || b->plane == OnList) && !pins.count((uintptr_t)b->node + b->pseudo)) note(b, 0);
 }
 
 // ---------------------------------------------------------------- queries

@@ -19,7 +19,7 @@
   X(flex) X(flex_grow) X(flex_shrink) X(flex_basis) X(flex_direction) X(flex_wrap) X(flex_flow) X(order) \
   X(justify_content) X(align_items) X(align_self) X(align_content) X(justify_items) X(justify_self) X(place_items) X(place_content) X(place_self) \
   X(gap) X(row_gap) X(column_gap) X(z_index) X(opacity) X(background) X(background_color) X(background_image) X(background_position) \
-  X(background_position_x) X(background_position_y) X(background_size) X(background_repeat) X(background_clip) X(box_shadow) \
+  X(background_position_x) X(background_position_y) X(background_size) X(background_repeat) X(background_clip) X(background_attachment) X(box_shadow) \
   X(transform) X(transform_origin) X(translate) X(scale) X(rotate) X(filter) X(backdrop_filter) X(scroll_snap_type) X(scroll_snap_align) X(scroll_snap_stop) X(overscroll_behavior) X(overscroll_behavior_x) X(overscroll_behavior_y) X(object_fit) X(object_position) \
   X(outline) X(outline_width) X(outline_style) X(outline_color) X(outline_offset) X(text_decoration) X(text_decoration_line) \
   X(text_overflow) X(line_clamp) X(vertical_align) X(content) X(clip_path) X(mask_image) X(mask_size) X(mask_position) \

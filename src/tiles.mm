@@ -11,8 +11,8 @@ IOSurface* Tiles::surface() {
 }
 void Tiles::drop(Tile& t) { if (t.px) pool_.push_back(t.px); t.px = nil; [t.layer removeFromSuperlayer]; t.layer = nil; t.done = false; }
 void Tiles::rest() {
-  const int j0 = down(oy_, N) - 1, j1 = down(oy_ + h_ - 1, N) + 1;
-  std::erase_if(map_[0], [&](auto& k) { int j = (int)(uint32_t)k.first; if (j >= j0 && j <= j1) return false; this->drop(k.second); return true; }); pool_.clear(); pad_ = {};
+  for (int pl : {0, 2}) { const View& v = v_[pl]; const int j0 = down(v.y + v.oy, N) - 1, j1 = down(v.y + v.oy + v.h - 1, N) + 1; std::erase_if(map_[pl], [&](auto& k) { int j = (int)(uint32_t)k.first; if (j >= j0 && j <= j1) return false; this->drop(k.second); return true; }); }
+  pool_.clear(); pad_ = {};
 }
 size_t Tiles::bytes() const { size_t n = pool_.size(); for (auto& m : map_) for (auto& [k, t] : m) n += t.px != nil; return n * N * N * 4 + pad_.capacity() * 4; }
 // A tile in one colour needs no pixels, and a clear one no layer.
@@ -46,17 +46,22 @@ bool Tiles::row(int pl, int j, int i0, int i1, float ps, bool ahead) {
 }
 bool Tiles::update(double budget) {
   Page::Damage d; if (!page_->takeDamage(d)) return false; const double t0 = nowMs(); const float ps = page_->dpr; const int W = (int)std::lround(page_->vw * ps), H = (int)std::lround(page_->vh * ps); if (W < 1 || H < 1) return false;
-  if (fresh_ || W != w_ || H != h_) { fresh_ = false; d.all = true; w_ = W; h_ = H; } const long drew = drawn; Layout* l = page_->layout.get(); const int ox = l ? (int)std::lround(l->atX * ps) : 0, oy = l ? (int)std::lround(l->atY * ps) : 0;
-  if (oy != oy_ || ox != ox_) { if (!d.all) { movedAt_ = t0; if (oy != oy_) dir_ = oy > oy_ ? 1 : -1; } ox_ = ox; oy_ = oy; }
-  const int keep0 = down(oy - H, N), keep1 = down(oy + H * 9 / 4, N), i0 = down(ox, N), i1 = down(ox + W - 1, N), j0 = down(oy, N), j1 = down(oy + H - 1, N);
-  for (int pl = 0; pl < 2; pl++) { const int a = pl ? 0 : keep0, b = pl ? down(H - 1, N) : keep1, x0 = pl ? 0 : i0, x1 = pl ? down(W - 1, N) : i1; std::erase_if(map_[pl], [&](auto& k) { int i = (int)(k.first >> 32), j = (int)(uint32_t)k.first; if (!d.all && j >= a && j <= b && i >= x0 && i <= x1) return false; this->drop(k.second); return true; }); }
-  for (int pl = 0; pl < 2; pl++) {
-    const int a = pl ? 0 : i0, b = pl ? down(W - 1, N) : i1, u = pl ? 0 : j0, v = pl ? down(H - 1, N) : j1;
+  if (fresh_ || W != w_ || H != h_) { fresh_ = false; d.all = true; w_ = W; h_ = H; } const long drew = drawn; Layout* l = page_->layout.get(); auto* li = l && l->list.box ? &l->list : nullptr; auto px = [&](float v) { return (int)std::lround(v * ps); };
+  auto stand = [&](int pl, int ox, int oy, int x, int y, int w, int h) { View& v = v_[pl]; if (oy != v.oy || ox != v.ox) { if (!d.all) { v.movedAt = t0; if (oy != v.oy) v.dir = oy > v.oy ? 1 : -1; } } v.ox = ox; v.oy = oy; v.x = x; v.y = y; v.w = w; v.h = h; };
+  stand(0, l ? px(l->atX) : 0, l ? px(l->atY) : 0, 0, 0, W, H); for (int pl : {1, 3}) stand(pl, 0, 0, 0, 0, W, H);
+  if (l && gen_ != l->list.gen) { gen_ = l->list.gen; for (int pl : {1, 2}) { for (auto& [k, t] : map_[pl]) drop(t); map_[pl].clear(); } v_[2] = {}; }  // another list
+  if (li) { const Rect& s = li->see; const int x0 = std::max(0, px(s.x)), y0 = std::max(0, px(s.y)), x1 = std::min(W, px(s.x + s.w)), y1 = std::min(H, px(s.y + s.h)); const double was = v_[2].movedAt; const bool first = !v_[2].w; stand(2, px(li->x), px(li->y), x0, y0, std::max(0, x1 - x0), std::max(0, y1 - y0)); if (first) v_[2].movedAt = was, v_[2].dir = 1; rim_[0] = li->rim.x * ps; rim_[1] = li->rim.y * ps; rim_[2] = (li->rim.x + li->rim.w) * ps; rim_[3] = (li->rim.y + li->rim.h) * ps; rim_[4] = li->round * ps; rim_[5] = li->corners; } else v_[2] = {};
+  int I0[4], I1[4], J0[4], J1[4], K0[4], K1[4];  // the columns and rows that show, and the rows worth keeping
+  for (int pl = 0; pl < 4; pl++) { const View& v = v_[pl]; const int x = v.x + v.ox, y = v.y + v.oy; I0[pl] = down(x, N); I1[pl] = down(x + v.w - 1, N); J0[pl] = down(y, N); J1[pl] = down(y + v.h - 1, N); const int far = std::max(v.h * 5 / 4, H * 3 / 4), near = std::max(v.h, H / 2);
+    K0[pl] = pl == 0 ? down(y - H, N) : pl == 2 ? down(y - (v.dir > 0 ? near : far), N) : J0[pl]; K1[pl] = pl == 0 ? down(y + H * 9 / 4, N) : pl == 2 ? down(y + v.h + (v.dir > 0 ? far : near), N) : J1[pl]; const bool none = !v.w || !v.h;
+    std::erase_if(map_[pl], [&](auto& k) { int i = (int)(k.first >> 32), j = (int)(uint32_t)k.first; if (!d.all && !none && j >= K0[pl] && j <= K1[pl] && i >= I0[pl] && i <= I1[pl]) return false; this->drop(k.second); return true; }); }
+  for (int pl = 0; pl < 4; pl++) {
+    if (!v_[pl].w || !v_[pl].h || (pl == 1 && !li)) continue; const int a = I0[pl], b = I1[pl], u = J0[pl], v = J1[pl], keep0 = K0[pl], keep1 = K1[pl]; const bool slides = pl == 0 || pl == 2;
     if (!d.all) {  // whole pixels, or edges blend twice
       struct R { int x0, y0, x1, y1; long area() const { return (long)(x1 - x0) * (y1 - y0); } }; std::vector<R> in;
-      for (const Rect& r : pl ? d.front : d.page) {
-        int x0 = (int)std::floor(r.x * ps) - 1, y0 = (int)std::floor(r.y * ps) - 1, x1 = (int)std::ceil((r.x + r.w) * ps) + 1, y1 = (int)std::ceil((r.y + r.h) * ps) + 1; if (!pl) for (int j = std::max(keep0, down(y0, N)); j <= std::min(keep1, down(y1, N)); j++) if (j < u || j > v) for (int i = a; i <= b; i++) if (i * N < x1 && (i + 1) * N > x0) if (auto it = map_[0].find(key(i, j)); it != map_[0].end()) { it->second.stale = true; it->second.since = t0; }
-        R q{std::max(x0, a * N), std::max(y0, u * N), std::min(x1, (b + 1) * N), std::min(y1, (v + 1) * N)}; if (pl) { q.x1 = std::min(q.x1, W); q.y1 = std::min(q.y1, H); } if (q.x0 >= q.x1 || q.y0 >= q.y1) continue; in.push_back(q);
+      for (const Rect& r : d.at[pl]) {
+        int x0 = (int)std::floor(r.x * ps) - 1, y0 = (int)std::floor(r.y * ps) - 1, x1 = (int)std::ceil((r.x + r.w) * ps) + 1, y1 = (int)std::ceil((r.y + r.h) * ps) + 1; if (slides) for (int j = std::max(keep0, down(y0, N)); j <= std::min(keep1, down(y1, N)); j++) if (j < u || j > v) for (int i = a; i <= b; i++) if (i * N < x1 && (i + 1) * N > x0) if (auto it = map_[pl].find(key(i, j)); it != map_[pl].end()) { it->second.stale = true; it->second.since = t0; }
+        R q{std::max(x0, a * N), std::max(y0, u * N), std::min(x1, (b + 1) * N), std::min(y1, (v + 1) * N)}; if (!slides) { q.x1 = std::min(q.x1, W); q.y1 = std::min(q.y1, H); } if (q.x0 >= q.x1 || q.y0 >= q.y1) continue; in.push_back(q);
       }
       // Few parts: overlapping work is worse than slightly larger work, and beyond a dozen the two that waste least are joined.
       auto join = [](R p, const R& q) { return R{std::min(p.x0, q.x0), std::min(p.y0, q.y0), std::max(p.x1, q.x1), std::max(p.y1, q.y1)}; };
@@ -70,21 +75,27 @@ bool Tiles::update(double budget) {
     for (int j = u; j <= v; j++) row(pl, j, a, b, ps, false);
   }
   // While it moves, draw what comes next before it is needed.
-  bool more = false; if (t0 - movedAt_ < 1000 && l && !page_->fullscreenEl) { const int last = down((int)std::ceil(std::max(l->docH(), l->vh) * ps) - 1, N); for (int k = 1; !more; k++) { const int f = dir_ > 0 ? j1 + k : j0 - k, g = dir_ > 0 ? j0 - k : j1 + k; const bool far = (dir_ > 0 ? (f * N - oy - H) : (oy - (f + 1) * N)) > H * 5 / 4; if (far) break;
-    for (int j : {f, g}) { if (j < 0 || j > last || j < keep0 || j > keep1 || (j == g && k * N > H / 2)) continue; if (nowMs() - t0 > budget) { more = true; break; } row(0, j, i0, i1, ps, true); } } }
-  if (place) {
-    auto full = [&](int j) { for (int i = i0; i <= i1; i++) { auto it = map_[0].find(key(i, j)); if (it == map_[0].end() || !it->second.done) return false; } return true; };
-    int a = j0, b = j1; while (a - 1 >= keep0 && full(a - 1)) a--; while (b + 1 <= keep1 && full(b + 1)) b++; place(ox, oy, a * N, (b + 1) * N);
-  } else if (host[0]) { CGPoint p = CGPointMake(-ox / points, -oy / points); host[0].position = p; movies.position = p; }
+  bool more = false; float least = 0, most = 0; page_->listRange(least, most);
+  for (int pl : {2, 0}) { const View& v = v_[pl]; if (more || t0 - v.movedAt > 1000 || !l || !v.w || !v.h || page_->fullscreenEl) continue; const int y = v.y + v.oy, first = pl ? down(px(least) + v.y, N) : 0, last = pl ? down(px(most) + v.y + v.h - 1, N) : down((int)std::ceil(std::max(l->docH(), l->vh) * ps) - 1, N), reach = pl ? std::max(v.h * 5 / 4, H * 3 / 4) : H * 5 / 4;
+    for (int k = 1; !more; k++) { const int f = v.dir > 0 ? J1[pl] + k : J0[pl] - k, g = v.dir > 0 ? J0[pl] - k : J1[pl] + k; const bool far = (v.dir > 0 ? (f * N - y - v.h) : (y - (f + 1) * N)) > reach; if (far) break;
+      for (int j : {f, g}) { if (j < first || j > last || j < K0[pl] || j > K1[pl] || (j == g && k * N > v.h / 2)) continue; if (nowMs() - t0 > budget) { more = true; break; } row(pl, j, I0[pl], I1[pl], ps, true); } } }
+  Stand st[2]; for (int n = 0; n < 2; n++) { const int pl = n * 2; const View& v = v_[pl]; if (!v.w || !v.h) continue; auto full = [&](int j) { for (int i = I0[pl]; i <= I1[pl]; i++) { auto it = map_[pl].find(key(i, j)); if (it == map_[pl].end() || !it->second.done) return false; } return true; };
+    int a = J0[pl], b = J1[pl]; while (a - 1 >= K0[pl] && full(a - 1)) a--; while (b + 1 <= K1[pl] && full(b + 1)) b++; st[n] = {v.x + v.ox, v.y + v.oy, a * N, (b + 1) * N}; }
+  if (place) place(st[0], st[1]); else if (host[0]) { CGPoint p = CGPointMake(-st[0].x / points, -st[0].y / points); host[0].position = p; movies.position = p; }
   if (drawn != drew) page_->painted(); shown_ = true; return more;
 }
 uint32_t Tiles::at(int x, int y) {
   auto px = [&](int pl, int X, int Y) -> uint32_t { auto it = map_[pl].find(key(down(X, N), down(Y, N))); if (it == map_[pl].end()) return 0; Tile& t = it->second; if (!t.px) return t.fill; [t.px lockWithOptions:kIOSurfaceLockReadOnly seed:nullptr]; uint32_t v = ((const uint32_t*)((const char*)t.px.baseAddress + (Y - down(Y, N) * N) * t.px.bytesPerRow))[X - down(X, N) * N]; [t.px unlockWithOptions:kIOSurfaceLockReadOnly seed:nullptr]; return v; };
-  uint32_t f = px(1, x, y); return f >> 24 == 255 ? f : f ? 0 : px(0, x + ox_, y + oy_);
+  for (int pl = 3; pl >= 0; pl--) { const View& v = v_[pl]; if (x < v.x || y < v.y || x >= v.x + v.w || y >= v.y + v.h) continue; uint32_t f = px(pl, x + v.ox, y + v.oy); if (f >> 24 == 255) return f; if (f) return 0; } return 0;
+}
+// How much of a pixel of the list lies inside the rounded corners that cut it.
+float Tiles::cover(int x, int y) const {
+  const float r = rim_[4], X = x + .5f, Y = y + .5f; const int on = (int)rim_[5]; if (!on) return 1; const float cx[4] = {rim_[0] + r, rim_[2] - r, rim_[2] - r, rim_[0] + r}, cy[4] = {rim_[1] + r, rim_[1] + r, rim_[3] - r, rim_[3] - r};
+  for (int i = 0; i < 4; i++) if (on >> i & 1) { const float dx = i == 1 || i == 2 ? X - cx[i] : cx[i] - X, dy = i > 1 ? Y - cy[i] : cy[i] - Y; if (dx > 0 && dy > 0) return std::clamp(r - hypotf(dx, dy) + .5f, 0.f, 1.f); } return 1;
 }
 void Tiles::picture(uint32_t* out, int w, int h) {
-  for (int pl = 0; pl < 2; pl++) { const int X = pl ? 0 : ox_, Y = pl ? 0 : oy_; for (int j = down(Y, N); j * N < Y + h; j++) for (int i = down(X, N); i * N < X + w; i++) { auto it = map_[pl].find(key(i, j)); if (it == map_[pl].end()) continue; Tile& t = it->second; if (t.px) [t.px lockWithOptions:kIOSurfaceLockReadOnly seed:nullptr];
-    for (int y = std::max(Y, j * N); y < std::min(Y + h, (j + 1) * N); y++) { const uint32_t* q = t.px ? (const uint32_t*)((const char*)t.px.baseAddress + (y - j * N) * t.px.bytesPerRow) : nullptr; for (int x = std::max(X, i * N); x < std::min(X + w, (i + 1) * N); x++) { uint32_t s = q ? q[x - i * N] : t.fill, &o = out[(size_t)(y - Y) * w + (x - X)], a = s >> 24; if (!pl || a == 255) { o = s; continue; } if (!s) continue; uint32_t r = 0; for (int b = 0; b < 32; b += 8) r |= std::min(255u, (s >> b & 255) + ((o >> b & 255) * (255 - a) + 127) / 255) << b; o = r; } }
+  for (int pl = 0; pl < 4; pl++) { const View& v = v_[pl]; if (!v.w || !v.h) continue; const int X = v.x + v.ox, Y = v.y + v.oy; for (int j = down(Y, N); j * N < Y + v.h; j++) for (int i = down(X, N); i * N < X + v.w; i++) { auto it = map_[pl].find(key(i, j)); if (it == map_[pl].end()) continue; Tile& t = it->second; if (t.px) [t.px lockWithOptions:kIOSurfaceLockReadOnly seed:nullptr];
+    for (int y = std::max(Y, j * N); y < std::min(Y + v.h, (j + 1) * N); y++) { const uint32_t* q = t.px ? (const uint32_t*)((const char*)t.px.baseAddress + (y - j * N) * t.px.bytesPerRow) : nullptr; for (int x = std::max(X, i * N); x < std::min(X + v.w, (i + 1) * N); x++) { const int wx = x - v.ox, wy = y - v.oy; if (wx >= w || wy >= h) continue; uint32_t s = q ? q[x - i * N] : t.fill, &o = out[(size_t)wy * w + wx], a = s >> 24; if (float k = pl == 2 ? cover(wx, wy) : 1; k < 1) { uint32_t q = 0; for (int b = 0; b < 32; b += 8) q |= (uint32_t)std::lround((s >> b & 255) * k) << b; s = q; a = s >> 24; } if (!pl || a == 255) { o = s; continue; } if (!s) continue; uint32_t r = 0; for (int b = 0; b < 32; b += 8) r |= std::min(255u, (s >> b & 255) + ((o >> b & 255) * (255 - a) + 127) / 255) << b; o = r; } }
     if (t.px) [t.px unlockWithOptions:kIOSurfaceLockReadOnly seed:nullptr]; } }
 }
 }  // namespace facet
