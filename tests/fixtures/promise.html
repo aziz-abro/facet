@@ -1,0 +1,20 @@
+<!doctype html><meta charset="utf-8"><title>promises</title><script>
+// A library replaces the global Promise and its static functions, as Facebook's database library does.
+// What the browser hands out must stay a built-in promise, and queued tasks must not pass through the library.
+const check = async () => {
+  const P = Promise, keep = { resolve: P.resolve, reject: P.reject, all: P.all }, out = {}; let used = 0;
+  class Mine { constructor(f) { used++; f(() => {}, () => {}); } then() { used++; return this; } static resolve() { used++; return new Mine(() => {}); } static reject() { return Mine.resolve(); } static all() { return Mine.resolve(); } }
+  Object.defineProperty(self, 'Promise', { value: Mine, configurable: true, writable: true }); Object.assign(P, { resolve: Mine.resolve, reject: Mine.reject, all: Mine.all });
+  let made, ran; const native = p => p.constructor === P && p instanceof P;
+  try {
+    ran = new P(ok => queueMicrotask(() => ok(true)));
+    made = { digest: crypto.subtle.digest('SHA-256', new Uint8Array(1)), text: new Response('a').text(), blob: new Blob(['b']).arrayBuffer(), read: new Blob(['c']).stream().getReader().read(), lock: navigator.locks.request('x', () => 1), dbs: indexedDB.databases(), wasm: WebAssembly.compile(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0])) };
+    for (const k in made) out[k] = native(made[k]);
+  } finally { Object.defineProperty(self, 'Promise', { value: P, configurable: true, writable: true }); Object.assign(P, keep); }
+  out.ran = await P.race([ran, new P(ok => setTimeout(ok, 1500, 'never'))]);
+  for (const k in made) out[k] = out[k] && await P.race([made[k].then(() => true, () => true), new P(ok => setTimeout(ok, 1500, 'stuck'))]);
+  out.untouched = used === 0; return out;
+};
+window.R = {}; check().then(o => { R.page = o; });
+const w = new Worker(URL.createObjectURL(new Blob([`const check = ${check}; check().then(o => postMessage(o));`]))); w.onmessage = e => { R.worker = e.data; };
+</script>

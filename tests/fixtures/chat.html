@@ -1,0 +1,11 @@
+<!doctype html><title>Chat</title><style>*{box-sizing:border-box}html,body{margin:0;height:100%;overflow:hidden;font:15px -apple-system,sans-serif}
+.top{height:56px;background:#fff;box-shadow:0 1px 2px #0003;position:fixed;inset:0 0 auto 0;z-index:3}.app{position:absolute;inset:56px 0 0 0;display:flex}
+.list{width:360px;overflow-y:auto;border-right:1px solid #ddd}.row{display:flex;gap:12px;padding:8px 12px;height:68px;align-items:center}.av{width:48px;height:48px;border-radius:50%;background:linear-gradient(#aac,#669)}
+.conv{flex:1;display:flex;flex-direction:column;min-width:0}.head{height:60px;box-shadow:0 1px 2px #0002;flex:none;position:relative;z-index:1}.log{flex:1;overflow-y:auto;padding:8px 16px;overflow-x:hidden}
+.m{display:flex;gap:8px;margin:3px 0;align-items:flex-end}.m.me{justify-content:flex-end}.b{max-width:60%;padding:8px 12px;border-radius:18px;background:#e4e6eb;white-space:pre-wrap}.me .b{color:#fff;background:linear-gradient(#0af,#a3f) fixed}.s{width:28px;height:28px;border-radius:50%;background:#888}
+.pic{width:260px;height:180px;border-radius:18px;background:linear-gradient(45deg,#fc6,#6cf)}.foot{height:60px;flex:none;border-top:1px solid #ddd}.day{text-align:center;color:#65676b;font-size:12px;margin:14px}</style>
+<div class=top></div><div class=app><div class=list id=l></div><div class=conv><div class=head>Name</div><div class=log id=log></div><div class=foot contenteditable></div></div></div>
+<script>const L=document.getElementById('l'),G=document.getElementById('log');for(let i=0;i<60;i++)L.insertAdjacentHTML('beforeend',`<div class=row><div class=av></div><div><b>Person ${i}</b><div>last message text ${i} · 3h</div></div></div>`);
+const W='the quick brown fox jumps over a lazy dog and then writes a longer message about it 😀 '.split(' ');
+for(let i=0;i<500;i++){const me=i%5>2,n=2+(i*7919)%26;let t='';for(let k=0;k<n;k++)t+=W[(i*31+k*7)%W.length]+' ';G.insertAdjacentHTML('beforeend',i%23==7?`<div class="m${me?' me':''}"><div class=pic></div></div>`:i%40==0?`<div class=day>Mon 10:${i%60}</div>`:`<div class="m${me?' me':''}">${me?'':'<div class=s></div>'}<div class=b>${t}</div></div>`)}
+G.scrollTop=G.scrollHeight;G.addEventListener('scroll',()=>{G.dataset.y=G.scrollTop});if(location.search)setInterval(()=>{const t=performance.now();while(performance.now()-t<60);},200)</script>

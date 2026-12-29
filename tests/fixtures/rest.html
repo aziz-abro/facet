@@ -1,0 +1,27 @@
+<!DOCTYPE html><meta charset=utf-8><title>rest</title><style>body{margin:0;height:9000px;position:relative}video{display:block;width:160px;height:90px}#far{position:absolute;top:7000px}
+@keyframes s{from{opacity:0}to{opacity:1}}#steps{animation:s 1s steps(4,end) infinite}#held{animation:s 1s linear infinite paused;animation-delay:-.25s}#late{animation:s .2s linear .5s both}</style>
+<video id=near src=clip.mp4 muted autoplay loop></video><video id=far src=clip.mp4 muted></video><video id=own muted></video><i id=steps>s</i><i id=held>h</i><i id=late>l</i>
+<script>// What must cost nothing: videos out of sight, chains of empty timers, animations that show no change, elements the page has dropped.
+const q = i => document.getElementById(i), wait = ms => new Promise(r => setTimeout(r, ms)), op = i => +getComputedStyle(q(i)).opacity, R = {}, meta = []; window.results = R;
+const T = async (n, f) => { try { const v = await f(); R[n] = v === true ? 'ok' : 'FAIL ' + JSON.stringify(v); } catch (e) { R[n] = 'FAIL ' + e; } };
+for (const t of ['loadedmetadata', 'loadeddata', 'canplay', 'seeked']) q('own').addEventListener(t, () => meta.push(t)); let gone = 0; const reg = new FinalizationRegistry(() => gone++);
+(async () => {
+  await T('chained timers pause', async () => { let n = 0, on = true; const f = () => { n++; if (on) setTimeout(f, 0); }; f(); await wait(300); on = false; return n > 20 && n < 110 || n; });
+  await T('steps', async () => { const s = new Set(); for (let i = 0; i < 40; i++) { s.add(op('steps')); await wait(25); } return [...s].every(x => [0, .25, .5, .75].includes(x)) && s.size === 4 || [...s]; });
+  await T('paused animation holds', async () => { const a = op('held'); await wait(200); return Math.abs(a - .25) < .02 && op('held') === a || [a, op('held')]; });
+  await T('delayed animation runs', () => op('late') === 1 || op('late'));
+  await T('video in the markup plays', () => !q('near').paused && q('near').currentTime > .2 || [q('near').readyState, q('near').currentTime]);
+  await T('video far away waits', () => q('far').readyState === 0 || q('far').readyState);
+  q('own').src = 'clip.mp4'; await q('own').play(); await wait(400); q('own').pause(); const at = q('own').currentTime;
+  scrollTo(0, 7000); await wait(900);
+  for (let i = 0; i < 100 && q('far').readyState < 2; i++) await wait(50); await T('it loads when near', () => q('far').readyState >= 2 || q('far').readyState);
+  await T('silent clip rests out of sight', async () => { const a = q('near').currentTime; await wait(500); return !q('near').paused && q('near').currentTime === a || [a, q('near').currentTime]; });
+  await T('a player let go keeps its place', () => Math.abs(q('own').currentTime - at) < .06 && q('own').readyState > 0 || [at, q('own').currentTime]);
+  scrollTo(0, 0); await wait(900);
+  await T('and comes back unnoticed', () => Math.abs(q('own').currentTime - at) < .15 && meta.join() === 'loadedmetadata,loadeddata,canplay' || [at, q('own').currentTime, meta]);
+  await T('it plays again', async () => { await q('own').play(); await wait(300); return q('own').currentTime > at + .1 || [at, q('own').currentTime]; });
+  await T('clip in sight moves again', async () => { const a = q('near').currentTime; await wait(300); return q('near').currentTime !== a; });
+  await T('observed elements can go', async () => { const io = new IntersectionObserver(() => {}), ro = new ResizeObserver(() => {}), mo = new MutationObserver(() => {}); window.keep = [io, ro, mo]; (() => { for (let i = 0; i < 300; i++) { const e = document.createElement('p'); document.body.append(e); io.observe(e); ro.observe(e); mo.observe(e, { childList: true }); reg.register(e, 0); e.remove(); } })(); for (let i = 0; i < 30 && gone < 250; i++) { let x = []; for (let k = 0; k < 40; k++) x.push(new Array(1e5).fill(k)); await wait(50); } return gone >= 250 || gone; });
+  await T('observers still report', async () => { const e = document.createElement('div'); e.style.height = '10px'; const got = []; new IntersectionObserver(l => got.push('i' + l.at(-1).isIntersecting)).observe(e); new ResizeObserver(l => got.push('r' + l.at(-1).contentRect.height)).observe(e); q('late').after(e); await wait(200); e.style.height = '20px'; await wait(200); return got.includes('itrue') && got.includes('r10') && got.includes('r20') || got; });
+  window.done = true; })();
+</script>

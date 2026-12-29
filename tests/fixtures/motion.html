@@ -1,0 +1,12 @@
+<!doctype html><meta charset=utf-8><style>
+body{margin:0;font:14px/20px sans-serif}div{width:50px;height:20px}
+#fade{background:#f00;transition:opacity .4s linear}#fade.off{opacity:0}
+#move{background:#00f;transition:transform .3s cubic-bezier(.1,.9,.2,1),background-color .3s}#move.on{transform:translateX(100px);background-color:#0f0}
+#wide{background:#888;transition:width .3s linear;overflow:hidden}#wide.on{width:150px}
+#ink{color:#000;transition:color .3s linear}#ink.on{color:#fff}
+#plain{background:#ff0}#plain.on{background:#0ff}
+@keyframes pulse{from{opacity:1}to{opacity:.3}}@keyframes once{from{transform:translateX(0)}to{transform:translateX(40px)}}
+#far{position:absolute;top:3000px;background:#0a0;animation:pulse .5s infinite alternate}#gone{display:none}#gone.on{display:block;background:#a0a}#gone b{display:block;animation:once .2s both}
+#spin{position:absolute;top:150px;background:#0a0}#spin.on{animation:pulse .5s infinite alternate}
+</style><div id=fade></div><div id=move></div><div id=wide></div><div id=ink><span id=kid>ink</span></div><div id=plain></div><div id=far></div><div id=gone><b id=in>x</b></div><div id=spin></div>
+<script>const E=[],q=i=>document.getElementById(i),cs=(i,p)=>getComputedStyle(q(i))[p];for(const t of['transitionstart','transitionend','animationstart','animationend'])document.addEventListener(t,e=>E.push(t+':'+e.target.id+':'+(e.propertyName||e.animationName)));</script>

@@ -1,0 +1,13 @@
+<!DOCTYPE html><meta charset=utf-8><style>body{margin:0;font:15px Arial;background:#f0f2f5}#feed{width:500px;margin:0 auto}.post{background:#fff;margin:0 0 16px;border-radius:8px;overflow:hidden;position:relative}.post img{width:40px;height:40px;border-radius:50%}video{width:100%;height:100%}</style>
+<div id=feed></div><div id=end style="height:1px"></div><script>
+// Mirrors Facebook's feed: a sentinel IntersectionObserver with rootMargin, off-screen posts emptied to fixed heights, autoplay on visibility.
+let next = 0, busy = false; window.stats = { pages: 0, posts: 0, live: 0, plays: 0, pauses: 0, resizes: 0 };
+const feed = document.getElementById('feed'), end = document.getElementById('end');
+const fill = p => { if (p._on) return; p._on = true; stats.live++; const d = p._d; p.innerHTML = d.video ? '<video muted playsinline loop src="clip.mp4"></video>' : `<img src="/img/${d.id}.png"> <b>Post ${d.id}</b><p>${'lorem ipsum dolor sit amet '.repeat(4)}</p>`; const v = p.querySelector('video'); if (v) { vis.observe(v); v.addEventListener('playing', () => stats.plays++); v.addEventListener('pause', () => stats.pauses++); } };
+const empty = p => { if (!p._on) return; p._on = false; stats.live--; const v = p.querySelector('video'); if (v) vis.unobserve(v); p.replaceChildren(); };
+const vis = new IntersectionObserver(es => es.forEach(e => e.isIntersecting && e.intersectionRatio >= .5 ? e.target.play().catch(() => {}) : e.target.pause()), { threshold: [0, .5, 1] });
+const virt = new IntersectionObserver(es => es.forEach(e => e.isIntersecting ? fill(e.target) : empty(e.target)), { rootMargin: '1200px 0px' });
+const ro = new ResizeObserver(es => stats.resizes += es.length);
+async function more() { if (busy) return; busy = true; const l = await (await fetch('/feed?after=' + next)).json(); next += l.length; stats.pages++; for (const d of l) { const p = document.createElement('div'); p.className = 'post'; p._d = d; p.style.height = d.h + 'px'; p.id = 'p' + d.id; feed.append(p); virt.observe(p); ro.observe(p); stats.posts++; } busy = false; sentinel.unobserve(end); sentinel.observe(end); }
+const sentinel = new IntersectionObserver(es => { if (es.some(e => e.isIntersecting)) more(); }, { rootMargin: '0px 0px 1500px 0px' }); sentinel.observe(end);
+</script>

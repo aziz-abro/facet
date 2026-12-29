@@ -1,0 +1,483 @@
+// Facet.app: an AppKit window around one facet::Page.
+#include "../src/media.h"
+#include "../src/tiles.h"
+#import <AppKit/AppKit.h>
+#import <QuartzCore/QuartzCore.h>
+#import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
+#import <UserNotifications/UserNotifications.h>
+#include <Carbon/Carbon.h>
+#include <Network/Network.h>
+#include <dlfcn.h>
+#include <mach/mach.h>
+#include <malloc/malloc.h>
+#include <sys/resource.h>
+#include <atomic>
+#include <mutex>
+using namespace facet;
+
+static NSString* const kHome = @"https://www.facebook.com/";
+static NSString* supportDir() { static NSString* d; if (!d) { const char* p = getenv("FACET_PROFILE"); d = p ? @(p) : [NSSearchPathForDirectoriesInDomains(NSApplicationSupportDirectory, NSUserDomainMask, YES).firstObject stringByAppendingPathComponent:@"Facet"]; [NSFileManager.defaultManager createDirectoryAtPath:d withIntermediateDirectories:YES attributes:@{NSFilePosixPermissions: @0700} error:nil]; } return d; }
+
+// Test aids work only together with a throwaway profile, so they can never touch the real one.
+static bool testing() { static bool t = getenv("FACET_PROFILE") != nullptr; return t; }
+static const char* aid(const char* name) { return testing() ? getenv(name) : nullptr; }
+// Facet only browses Facebook's own sites; anything else belongs in the default browser.
+static bool isHome(const Str& url) {
+  if (sv(url).starts_with("about:")) return true;
+  NSURL* x = [NSURL URLWithString:ns(url)]; if (!x || x.user || x.password) return false;  // read the way the network will read it
+  Str h = str(x.host.lowercaseString), s = str(x.scheme.lowercaseString); if (aid("FACET_ALLOW_LOCAL") && ((s == "http" && h == "127.0.0.1") || s == "file")) return true;
+  if (s != "https" || (x.port && x.port.intValue != 443)) return false;
+  if (h == "l.facebook.com" || h == "lm.facebook.com") return false;  // link shims lead elsewhere
+  for (sv d : {sv("facebook.com"), sv("messenger.com"), sv("fb.com"), sv("m.me"), sv("fb.me"), sv("fb.watch"), sv("meta.com")}) if (h == d || (h.size() > d.size() && h.ends_with(d) && h[h.size() - d.size() - 1] == '.')) return true;
+  return false;
+}
+
+// ---- compatibility log: which web features were missing and which script errors occurred. Never page text, addresses' queries, ids or tokens.
+struct CompatLog {
+  NSString* path = [supportDir() stringByAppendingPathComponent:@"compatibility.log"]; std::map<Str, int> seen;
+  // Logs from early versions could quote page text: one without this first line is thrown away.
+  static NSData* head() { return [@"Facet compatibility log 2\n" dataUsingEncoding:NSUTF8StringEncoding]; }
+  CompatLog() { NSFileHandle* h = [NSFileHandle fileHandleForReadingAtPath:path]; if (h && ![[h readDataOfLength:head().length] isEqual:head()]) forget(); [h closeFile]; }
+  static Str scrub(const Str& in) {
+    NSString* s = ns(in.substr(0, 1500)); NSRange nl = [s rangeOfString:@"\n"]; if (nl.location != NSNotFound) s = [s substringToIndex:nl.location];
+    auto re = [&](NSString* p, NSString* r) { s = [s stringByReplacingOccurrencesOfString:p withString:r options:NSRegularExpressionSearch range:NSMakeRange(0, s.length)]; };
+    re(@"(https?|wss)://([^/\\s?#]+)[^\\s)]*", @"$1://$2/…"); re(@"[\"“][^\"”]*[\"”]", @"\"…\""); re(@"(?<![\\w/:])/[\\w.%-]+(/[\\w.%-]*)+", @"/…"); re(@"[\\w.+-]+@[\\w-]+\\.[\\w.]+", @"…"); re(@"\\b[A-Za-z0-9_-]{28,}\\b", @"…"); re(@"\\d{5,}", @"#");
+    return str(s.length > 220 ? [s substringToIndex:220] : s);
+  }
+  // A site's own error messages can quote what people wrote. Only messages the script engine itself words are kept; for the rest, the kind of error and where it came from.
+  static Str plain(const Str& m) {
+    NSString* s = ns(m.substr(0, 1500)); NSArray* l = [s componentsSeparatedByString:@"\n"]; NSString* a = l[0]; NSRange r = [a rangeOfString:@"Minified React error #\\d+" options:NSRegularExpressionSearch]; if (r.length) return str([a substringWithRange:r]);
+    if ([a rangeOfString:@"^(Unhandled rejection: )?(Type|Reference|Syntax|Range)Error: (.{0,120} is not (a function|an object|a constructor|iterable|defined)\\b|Can't find variable: [\\w$]+$|undefined is not|null is not|Attempted to assign to readonly|Maximum call stack|Unexpected (token|identifier|end|keyword|string|number)|Cannot (access|convert|call|declare))" options:NSRegularExpressionSearch].length) return str(a);
+    r = [a rangeOfString:@"^(Unhandled rejection: )?[A-Za-z]{0,40}(Error|Exception)?(?=:)" options:NSRegularExpressionSearch]; NSString *kind = r.length ? [a substringWithRange:r] : @"Error", *at = @""; for (NSUInteger i = 1; i < l.count && !at.length; i++) { NSRange q = [l[i] rangeOfString:@"([\\w$.]*@)?https?://[^/]+/\\S*?([\\w.-]+:\\d+:\\d+)$" options:NSRegularExpressionSearch]; if (q.length) { NSString* f = [l[i] substringWithRange:q]; at = [f substringFromIndex:[f rangeOfString:@"/" options:NSBackwardsSearch].location + 1]; } }
+    return str(at.length ? [NSString stringWithFormat:@"%@ at %@", kind, at] : kind);
+  }
+  void forget() { seen.clear(); [NSFileManager.defaultManager removeItemAtPath:path error:nil]; }
+  void add(const Str& lvl, const Str& m) {
+    if (lvl != "compat" && lvl != "error") return; Str k = lvl + " " + scrub(lvl == "error" ? plain(m) : m); if (seen.size() > 800 || seen[k]++) return;
+    static NSDateFormatter* f = [] { auto* x = [NSDateFormatter new]; x.dateFormat = @"yyyy-MM-dd HH:mm:ss"; return x; }();
+    NSData* d = [[NSString stringWithFormat:@"%@ %@\n", [f stringFromDate:NSDate.date], ns(k)] dataUsingEncoding:NSUTF8StringEncoding]; NSFileHandle* h = [NSFileHandle fileHandleForWritingAtPath:path];
+    if (!h) { NSMutableData* all = [head() mutableCopy]; [all appendData:d]; [all writeToFile:path options:0 error:nil]; [NSFileManager.defaultManager setAttributes:@{NSFilePosixPermissions: @0600} ofItemAtPath:path error:nil]; return; }
+    if ([h seekToEndOfFile] > 512 * 1024) { [h truncateFileAtOffset:0]; [h writeData:head()]; } [h writeData:d]; [h closeFile];
+  }
+};
+
+@class FTView;
+@interface FTController : NSObject <NSApplicationDelegate, NSWindowDelegate, NSToolbarDelegate, NSMenuItemValidation, NSSearchFieldDelegate, UNUserNotificationCenterDelegate>
+@property NSWindow* window; @property FTView* view; @property NSMutableDictionary* noteCallbacks;
+- (void)syncState; - (void)open:(NSString*)url; - (void)tint:(uint32_t)rgb; - (void)goBack:(id)s; - (void)goForward:(id)s; - (void)reload:(id)s;
+@end
+
+// A small round arrow that follows a two-finger swipe, and the note that shows the zoom level.
+@interface FTHint : NSVisualEffectView { @public NSImageView* icon; NSTextField* text; }
+@end
+@implementation FTHint
+- (instancetype)initWithSize:(NSSize)s {
+  if ((self = [super initWithFrame:NSMakeRect(0, 0, s.width, s.height)])) { self.material = NSVisualEffectMaterialHUDWindow; self.blendingMode = NSVisualEffectBlendingModeWithinWindow; self.state = NSVisualEffectStateActive; self.wantsLayer = YES; self.layer.cornerRadius = s.height / 2; self.layer.masksToBounds = YES; self.alphaValue = 0;
+    icon = [[NSImageView alloc] initWithFrame:self.bounds]; icon.symbolConfiguration = [NSImageSymbolConfiguration configurationWithPointSize:17 weight:NSFontWeightSemibold]; [self addSubview:icon]; text = [NSTextField labelWithString:@""]; text.alignment = NSTextAlignmentCenter; text.font = [NSFont monospacedDigitSystemFontOfSize:13 weight:NSFontWeightMedium]; text.frame = NSMakeRect(0, (s.height - 18) / 2, s.width, 18); [self addSubview:text]; }
+  return self;
+}
+- (NSView*)hitTest:(NSPoint)p { return nil; }
+@end
+
+// The page, held for as long as this object lives: meanwhile the engine's thread waits. Empty while a message box of the page is open.
+struct Held { Page* p = nullptr; Held() = default; explicit Held(Page* q) { if (q && takePage()) p = q; } Held(Held&& o) : p(o.p) { o.p = nullptr; } ~Held() { if (p) givePage(); } Page* operator->() const { return p; } explicit operator bool() const { return p; } };
+#define TELL(x) do { if (auto held_ = self.page) held_->x; } while (0)
+// What the window needs to know about the page at any time, without waiting for it.
+struct State { Str url, title; bool loading = false, back = false, fwd = false, editing = false, copyable = false, password = false; float cx = 0, cy = 0, cw = 0, ch = 0; bool operator==(const State&) const = default; };
+// Scrolling does not wait for the page either: the window slides the squares that are already drawn, and the page catches up. All in screen pixels.
+struct Wheel { NSPoint p; float dx, dy; int mods, phase; bool ahead; int spot; };
+struct Glide { std::mutex m; std::vector<Wheel> wheels; bool simple = false, window = false; float ps = 2, points = 2; int x = 0, at = 0, from = 0, to = 0, most = 0, high = 0; int spot = 0; long sent = 0, done = 0, slides = 0, shorts = 0, wrong = 0; NSPoint where{}; double when = -1e9, barY = 0, barK = 0; bool move = false; NSPoint mp{}; int mb = 0, mm = 0; };
+
+struct Client : PageClient {
+  __weak FTView* view; __weak FTController* app; CompatLog compat; std::unique_ptr<Net> net; std::unique_ptr<Page> page; State told; void publish();
+  std::atomic<bool> isFocused{false}, isStill{false}, isSteady{false}, allowed{false}, denied{false}; std::atomic<float> screenW{1512}, screenH{982};  // kept up to date by the window
+  void scheduleFrame() override; void titleChanged(const Str&) override; void urlChanged(const Str&) override; void loading(bool) override; void openExternal(const Str&) override; void console(const Str&, const Str&) override; void cursor(Cursor) override;
+  bool wasFull = false, askedFull = false; bool lessMotion() override { return isStill; } void saveFile(NSData*, const Str&) override;
+  bool dialog(const Str&, const Str&) override; Str notify(const Str&, const std::vector<Str>&, std::function<void(Str)>) override; void setClipboard(const Str&) override; void pickFiles(bool, const Str&, std::function<void(std::vector<Str>)>) override; void popupMenu(const std::vector<Str>&, int, facet::Rect, std::function<void(int)>) override;
+  struct Spot { AVPlayer* pl; facet::Rect r; Fit fit; bool shown, front; }; std::unordered_map<void*, Spot> spots;
+  void placeVideo(void*, AVPlayer*, facet::Rect, Fit, bool, bool) override; bool hasVideoLayers() override { return true; } bool steadyBars() override { return isSteady; } void fullscreen(bool) override; void editingChanged() override; bool visible() override; bool focused() override; void screenSize(float&, float&) override;
+};
+
+@interface FTView : NSView <NSTextInputClient, NSMenuItemValidation> {
+ @public
+  std::unique_ptr<Client> client; NSString* marked; NSRange markedSel; bool keyHandled; CGFloat zoom; NSCursor* cur;
+  CALayer *base, *movies[2], *planes[2], *thumb, *bar; std::unique_ptr<Tiles> tiles; FTHint* arrow; bool swiping, idleQ, restQ, resizeQ, began; std::atomic<bool> covered, asked; State st; Glide glide; long applied; CADisplayLink* rollLink; std::shared_ptr<std::pair<int, int>> rollN; NSPoint rollAt; int rollI, rollMoves; double rollT, rollLast, rollSeen, rollLag, rollEnd, rollWas; std::vector<double> rollGaps; double lastDraw, hiddenAt; uint32_t topColor; std::unordered_map<void*, AVPlayerLayer*> movie;
+  bool loadingShown; double loadAt; bool resized; CADisplayLink* link; double frameMs, worstMs; std::atomic<long> frames; int popupPick;
+}
+- (void)start; - (void)needFrame; - (void)draw; - (void)progress:(BOOL)on; - (BOOL)seen; - (void)seenChanged; - (void)sync; - (Held)page; - (void)facts; - (void)roll:(NSString*)spec; - (void)scroll:(NSPoint)p x:(float)dx y:(float)dy mods:(int)m phase:(int)ph;
+@end
+
+@implementation FTView
+- (BOOL)isFlipped { return YES; }
+- (BOOL)acceptsFirstResponder { return YES; }
+- (BOOL)acceptsFirstMouse:(NSEvent*)e { return NO; }
+- (BOOL)wantsUpdateLayer { return YES; }
+- (instancetype)initWithFrame:(NSRect)r {
+  if ((self = [super initWithFrame:r])) {
+    zoom = 1; cur = NSCursor.arrowCursor; self.layer = [CALayer layer]; self.wantsLayer = YES; self.layer.masksToBounds = YES; id off = @{@"contents": NSNull.null, @"bounds": NSNull.null, @"position": NSNull.null, @"hidden": NSNull.null, @"sublayers": NSNull.null, @"backgroundColor": NSNull.null};
+    auto mk = [&] { CALayer* l = [CALayer layer]; l.anchorPoint = CGPointZero; l.actions = off; [self.layer addSublayer:l]; return l; }; base = mk(); for (int i = 0; i < 2; i++) { movies[i] = mk(); planes[i] = mk(); } self.layer.geometryFlipped = NO; thumb = mk(); thumb.cornerRadius = 3.5; thumb.hidden = YES; bar = mk(); bar.opacity = 0; bar.backgroundColor = [NSColor colorWithSRGBRed:.03 green:.4 blue:1 alpha:1].CGColor;
+    [self registerForDraggedTypes:@[NSPasteboardTypeFileURL]];
+  }
+  return self;
+}
+- (void)start {
+  // A test profile (FACET_PROFILE) never shares cookies with the real app.
+  [NSFileManager.defaultManager removeItemAtPath:[supportDir() stringByAppendingPathComponent:@"Profile/tmp"] error:nil]; client = std::make_unique<Client>(); client->view = self; [self facts]; startEngine();
+  engineSync(^{  // the script engine belongs to the thread that starts it
+    client->net = std::make_unique<Net>(testing()); client->page = std::make_unique<Page>(client.get(), client->net.get(), str([supportDir() stringByAppendingPathComponent:@"Profile"])); tiles = std::make_unique<Tiles>(client->page.get()); for (int i = 0; i < 2; i++) tiles->host[i] = planes[i]; tiles->movies = movies[0]; client->page->allowNavigation = isHome; client->page->userActivated = false;
+    tiles->place = [self](int x, int y, int from, int to) { std::lock_guard l(glide.m); Page* p = client->page.get(); glide.x = x; glide.at = y; glide.from = from; glide.to = to; glide.high = (int)std::lround(p->vh * p->dpr); glide.most = p->layout ? (int)std::lround(p->layout->maxScrollY() * p->dpr) : 0; glide.simple = p->simple() && !p->fullscreenEl; glide.done = applied; [self slide]; };
+  });
+  [self sync];
+}
+- (Held)page { return Held(client ? client->page.get() : nullptr); }
+// Puts the page plane where the scrolling fingers want it, as far as it is drawn. Called with `glide` locked, from either thread.
+- (void)slide {
+  auto& g = glide; int y = g.at; if (g.simple && g.sent != g.done) { int want = (int)std::clamp<long>(g.at + g.sent - g.done, 0, std::max(g.most, g.at)); y = std::clamp(want, std::min(g.from, g.at), std::max(g.to - g.high, g.at)); if (y != want) g.shorts++; }
+  CGPoint p = CGPointMake(-g.x / g.points, -y / g.points); if (!CGPointEqualToPoint(planes[0].position, p)) { planes[0].position = p; movies[0].position = p; g.slides++; } CGPoint b = CGPointMake(thumb.position.x, g.barY + (y - g.at) * g.barK); if (!thumb.hidden && !CGPointEqualToPoint(thumb.position, b)) thumb.position = b;
+}
+- (void)facts { if (!client) return; NSRect r = (self.window.screen ?: NSScreen.mainScreen).frame; client->screenW = r.size.width; client->screenH = r.size.height; client->isFocused = self.window.isKeyWindow && NSApp.isActive; client->isStill = NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion; client->isSteady = NSScroller.preferredScrollerStyle == NSScrollerStyleLegacy; }
+- (BOOL)dark { return [[NSApp.effectiveAppearance bestMatchFromAppearancesWithNames:@[NSAppearanceNameAqua, NSAppearanceNameDarkAqua]] isEqual:NSAppearanceNameDarkAqua]; }
+- (void)sync {
+  if (!client || !tiles) return; [self facts]; CGFloat s = self.window ? self.window.backingScaleFactor : 2; NSSize z = self.bounds.size; if (z.width < 1 || z.height < 1) return;
+  [CATransaction begin]; [CATransaction setDisableActions:YES]; base.frame = self.bounds; base.backgroundColor = (self.dark ? [NSColor colorWithSRGBRed:.11 green:.114 blue:.118 alpha:1] : NSColor.whiteColor).CGColor; [CATransaction commit];
+  auto p = self.page; if (!p) return; { std::lock_guard l(glide.m); glide.ps = s * zoom; glide.points = s; } tiles->points = s; tiles->reset(); if (p->layout) p->layout->steadyBars = client->steadyBars(); p->resize(z.width / zoom, z.height / zoom, s * zoom, self.dark); p->repaintAll();
+}
+- (void)setFrameSize:(NSSize)s { [super setFrameSize:s]; if (!self.inLiveResize || !tiles || !tiles->shown()) { [self sync]; return; } resized = YES; if (resizeQ) return; resizeQ = true; dispatch_async(dispatch_get_main_queue(), ^{ self->resizeQ = false; if (!self->resized) return; self->resized = NO; [self sync]; if (auto p = self.page) [self draw]; }); }  // while the edge is dragged, once per frame is enough
+- (void)viewDidEndLiveResize { [super viewDidEndLiveResize]; if (resized) { resized = NO; [self sync]; if (auto p = self.page) [self draw]; } }
+- (void)viewDidChangeBackingProperties { [super viewDidChangeBackingProperties]; [self sync]; }
+- (void)viewDidMoveToWindow { [super viewDidMoveToWindow]; if (self.window && !link) { link = [self displayLinkWithTarget:self selector:@selector(tick:)]; [link addToRunLoop:NSRunLoop.mainRunLoop forMode:NSRunLoopCommonModes]; link.paused = YES; } [self sync]; }
+- (void)updateLayer {}
+// Nobody can see a covered or minimised window: no drawing, no animation frames, and one look a second for a new title.
+- (BOOL)seen { static const bool forced = aid("FACET_SNAPSHOT") && !aid("FACET_COVERED"); return forced || (!aid("FACET_COVERED") && (self.window.occlusionState & NSWindowOcclusionStateVisible)); }
+- (void)needFrame {
+  if (!onEngine()) { soon(^{ [self needFrame]; }); return; } if (!covered) { if (!asked.exchange(true)) dispatch_async(dispatch_get_main_queue(), ^{ self->link.paused = NO; }); return; } if (idleQ) return; idleQ = true;
+  later(dispatch_time(0, 1e9), ^{ self->idleQ = false; if (self->covered) { self->client->page->idle(); self->client->publish(); } });
+}
+- (void)seenChanged {
+  bool c = !self.seen; if (c == covered || !client) return; covered = c; link.paused = YES;
+  soon(^{ self->asked = false; self->client->page->visibilityChanged(); if (!c) { [self needFrame]; return; } double at = self->hiddenAt = nowMs(); later(dispatch_time(0, 8e9), ^{ if (self->covered && self->hiddenAt == at) { [CATransaction begin]; self->tiles->rest(); [CATransaction commit]; self->client->page->slim(true); } }); });
+}
+// What was drawn ahead of time is only needed while things move.
+- (void)rest { if (restQ) return; restQ = true; later(dispatch_time(0, 3e9), ^{ self->restQ = false; if (nowMs() - self->lastDraw > 2500) { [CATransaction begin]; self->tiles->rest(); [CATransaction commit]; } else [self rest]; }); }
+- (void)progress:(BOOL)on {
+  CGFloat w = self.bounds.size.width; [CATransaction begin]; [CATransaction setDisableActions:YES]; [bar removeAllAnimations]; bar.frame = CGRectMake(0, 0, w, 2.5); bar.opacity = 0;
+  auto anim = [&](NSString* k, NSArray* v, NSArray* t, double d, bool stay) { CAKeyframeAnimation* a = [CAKeyframeAnimation animationWithKeyPath:k]; a.values = v; a.keyTimes = t; a.duration = d; if (stay) { a.fillMode = kCAFillModeForwards; a.removedOnCompletion = NO; } [bar addAnimation:a forKey:k]; };
+  if (on) { anim(@"transform.scale.x", @[@0, @0, @.35, @.6, @.85], @[@0, @.01, @.08, @.3, @1], 15, true); anim(@"opacity", @[@0, @0, @1, @1], @[@0, @.012, @.02, @1], 15, true); }
+  else if (loadingShown && nowMs() - loadAt > 200) { anim(@"transform.scale.x", @[@.7, @1, @1], @[@0, @.5, @1], .45, false); anim(@"opacity", @[@1, @1, @0], @[@0, @.5, @1], .45, false); }
+  loadingShown = on; loadAt = nowMs(); [CATransaction commit];
+}
+// The screen's beat reaches the main thread, which only passes it on.
+- (void)tick:(CADisplayLink*)l { l.paused = YES; soon(^{ self->asked = false; if (!self->covered) [self draw]; }); }
+// Runs one page frame, then brings the picture up to date. Needs the page held.
+- (void)draw {
+  if (!holdsPage()) { NSLog(@"draw without the page"); return; }
+  Page* p = client->page.get(); double t0 = nowMs(); std::vector<Wheel> l; { std::lock_guard g(glide.m); l.swap(glide.wheels); }
+  [CATransaction begin]; [CATransaction setDisableActions:YES]; for (auto& w : l) { p->wheel(w.p.x, w.p.y, w.dx, w.dy, w.mods, w.phase); if (w.ahead) applied += std::lround(w.dy * glide.ps); } if (!l.empty()) { std::lock_guard g(glide.m); if (l.back().spot == glide.spot) glide.window = p->windowTakesWheel(); if (l.back().ahead && !p->windowTakesWheel()) glide.wrong++; }
+  p->frame(); const long had = tiles->drawn, went = glide.at; const bool more = tiles->update(6);
+  facet::Rect r; float k = 0; { const bool on = p->windowBar(r, k); std::lock_guard g(glide.m); if (on) { CGRect b = CGRectMake(0, 0, r.w * zoom, r.h * zoom); if (!CGRectEqualToRect(thumb.bounds, b)) thumb.bounds = b; if (!thumb.backgroundColor) thumb.backgroundColor = CGColorCreateGenericGray(.5, 1); thumb.opacity = k; thumb.hidden = NO; glide.barY = r.y * zoom; glide.barK = glide.most > 0 ? (p->vh - r.h) * zoom / glide.most : 0; if (thumb.position.x != r.x * zoom) thumb.position = CGPointMake(r.x * zoom, glide.barY); [self slide]; } else if (!thumb.hidden) thumb.hidden = YES; }
+  const bool slid = went != glide.at, drew = had != tiles->drawn;
+  if (slid || drew) {  // what colour is the page's top edge? The toolbar takes it on.
+    int w = (int)std::lround(p->vw * p->dpr); uint32_t c[5]; for (int i = 0; i < 5; i++) c[i] = tiles->at((int)(w * (.02 + .23 * i)), 2); for (int i = 0; i < 3; i++) if (std::count(c, c + 5, c[i]) >= 3) { if (c[i] >> 24 == 255 && c[i] != topColor) { uint32_t rgb = topColor = c[i]; FTController* a = client->app; dispatch_async(dispatch_get_main_queue(), ^{ [a tint:rgb & 0xffffff]; }); } break; }
+    lastDraw = nowMs(); [self rest];
+  }
+  client->publish(); [CATransaction commit]; if (more) [self needFrame]; if (!slid && !drew) return;
+  double ms = nowMs() - t0; frames++; frameMs += ms; worstMs = std::max(worstMs, ms);
+}
+// ---- mouse
+static int mods(NSEvent* e) { auto f = e.modifierFlags; return (f & NSEventModifierFlagControl ? 1 : 0) | (f & NSEventModifierFlagShift ? 2 : 0) | (f & NSEventModifierFlagOption ? 4 : 0) | (f & NSEventModifierFlagCommand ? 8 : 0); }
+- (NSPoint)at:(NSEvent*)e { NSPoint p = [self convertPoint:e.locationInWindow fromView:nil]; return {p.x / zoom, p.y / zoom}; }
+- (void)updateTrackingAreas { [super updateTrackingAreas]; for (NSTrackingArea* a in self.trackingAreas.copy) [self removeTrackingArea:a]; [self addTrackingArea:[[NSTrackingArea alloc] initWithRect:NSZeroRect options:NSTrackingMouseMoved | NSTrackingMouseEnteredAndExited | NSTrackingActiveInKeyWindow | NSTrackingInVisibleRect | NSTrackingCursorUpdate owner:self userInfo:nil]]; }
+- (void)cursorUpdate:(NSEvent*)e { [cur set]; }
+// The pointer's way over the page is passed on when the page has time; only its latest place matters.
+- (void)move:(NSEvent*)e buttons:(int)b { NSPoint p = [self at:e]; { std::lock_guard l(glide.m); glide.mp = p; glide.mb = b; glide.mm = mods(e); if (glide.move) return; glide.move = true; } soon(^{ [self moved]; }); }
+- (void)moved { NSPoint p; int b, m; { std::lock_guard l(glide.m); if (!glide.move) return; glide.move = false; p = glide.mp; b = glide.mb; m = glide.mm; } client->page->mouseMove(p.x, p.y, b, m); }
+- (void)mouseMoved:(NSEvent*)e { [self move:e buttons:0]; }
+- (void)mouseDragged:(NSEvent*)e { [self move:e buttons:1]; }
+- (void)mouseExited:(NSEvent*)e { soon(^{ [self moved]; self->client->page->mouseLeave(); }); }
+- (void)mouseDown:(NSEvent*)e { [self.window makeFirstResponder:self]; if (marked) [self unmarkText]; if (e.modifierFlags & NSEventModifierFlagControl) { [self rightMouseDown:e]; return; } NSPoint p = [self at:e]; if (auto g = self.page) { [self moved]; g->mouseDown(p.x, p.y, 0, (int)e.clickCount, mods(e)); client->publish(); } }
+- (void)mouseUp:(NSEvent*)e { NSPoint p = [self at:e]; if (auto g = self.page) { [self moved]; g->mouseUp(p.x, p.y, 0, (int)e.clickCount, mods(e)); client->publish(); } }
+- (BOOL)wantsScrollEventsForSwipeTrackingOnAxis:(NSEventGestureAxis)a { return a == NSEventGestureAxisHorizontal; }
+// Two fingers sideways, where the page itself has nothing to scroll that way, goes back or forward.
+- (BOOL)swipe:(NSEvent*)e {
+  if (swiping) return YES; if (e.phase != NSEventPhaseBegan && e.phase != NSEventPhaseChanged) return NO; CGFloat dx = e.scrollingDeltaX, dy = e.scrollingDeltaY; if (std::fabs(dx) < 2 || std::fabs(dx) < std::fabs(dy) * 2 || !NSEvent.isSwipeTrackingFromScrollEventsEnabled) return NO;
+  int dir = dx > 0 ? -1 : 1; NSPoint p = [self at:e]; if (!(dir < 0 ? st.back : st.fwd)) return NO; { auto g = self.page; if (!g || g->pans(p.x, p.y, -dx)) return NO; } swiping = true; __weak FTView* me = self; FTHint* h = arrow; h->icon.image = [NSImage imageWithSystemSymbolName:dir < 0 ? @"chevron.left" : @"chevron.right" accessibilityDescription:nil]; CGFloat W = self.bounds.size.width, y = (self.superview.bounds.size.height - 44) / 2;
+  [e trackSwipeEventWithOptions:NSEventSwipeTrackingLockDirection dampenAmountThresholdMin:dir > 0 ? -1 : 0 max:dir < 0 ? 1 : 0 usingHandler:^(CGFloat a, NSEventPhase ph, BOOL done, BOOL*) {
+    CGFloat k = std::min(1.0, std::fabs(a) * 2.2); [h setFrameOrigin:NSMakePoint(dir < 0 ? -44 + 60 * k : W - 60 * k, y)]; h.alphaValue = k; if (ph == NSEventPhaseEnded) if (auto g = me.page) g->go(dir); if (done) { h.alphaValue = 0; if (FTView* v = me) v->swiping = false; } }];
+  return YES;
+}
+- (void)otherMouseDown:(NSEvent*)e { if (e.buttonNumber == 3) TELL(go(-1)); else if (e.buttonNumber == 4) TELL(go(1)); }
+- (void)scrollWheel:(NSEvent*)e { if ([self swipe:e]) return; CGFloat k = e.hasPreciseScrollingDeltas ? 1 : 40; int ph = e.momentumPhase != NSEventPhaseNone ? 3 : e.phase & NSEventPhaseBegan ? 4 : e.phase & (NSEventPhaseEnded | NSEventPhaseCancelled) ? 2 : e.phase != NSEventPhaseNone ? 1 : 0; [self scroll:[self at:e] x:-e.scrollingDeltaX * k / zoom y:-e.scrollingDeltaY * k / zoom mods:mods(e) phase:ph]; }
+- (void)scroll:(NSPoint)p x:(float)dx y:(float)dy mods:(int)m phase:(int)ph {
+  auto& g = glide; dy = std::round(dy * g.ps) / g.ps; dx = std::round(dx * g.ps) / g.ps; if (ph == 1 && began) ph = 4; began = ph == 4 && !dx && !dy; if (!dx && !dy && ph != 2) return;  // a swipe starts with its first movement
+  const double now = nowMs();
+  { std::lock_guard l(g.m);
+    // Does this scroll the window? The page has the last word; until it says otherwise, the same place scrolls the same thing as just before.
+    if (now - g.when > 3000 || std::fabs(p.x - g.where.x) + std::fabs(p.y - g.where.y) > 6) { g.window = false; g.spot++; g.where = p; } g.when = now; const bool ahead = g.window && g.simple && dy && !m && std::fabs(dy) > std::fabs(dx);
+    if (ahead) { g.sent += std::lround(dy * g.ps); [CATransaction begin]; [CATransaction setDisableActions:YES]; [self slide]; [CATransaction commit]; }
+    if (!g.wheels.empty() && g.wheels.back().phase == ph && g.wheels.back().mods == m && g.wheels.back().ahead == ahead && g.wheels.back().spot == g.spot && ph != 2 && ph != 4) { Wheel& w = g.wheels.back(); w.dx += dx; w.dy += dy; w.p = p; } else g.wheels.push_back({p, dx, dy, m, ph, ahead, g.spot}); }
+  [self needFrame];
+}
+// Development aid, "pixels-per-tick ticks": scrolls steadily at 120 ticks a second and says how evenly the picture followed, screen refresh by screen refresh.
+- (void)roll:(NSString*)spec {
+  auto n = std::make_shared<std::pair<int, int>>(); rollAt = {self.bounds.size.width / 2, self.bounds.size.height / 2}; if (NSArray* a = [spec componentsSeparatedByString:@" "]; a.count > 3) rollAt = {[a[2] doubleValue], [a[3] doubleValue]}; sscanf(spec.UTF8String, "%d %d", &n->first, &n->second); rollT = nowMs(); rollN = n; rollI = 0; rollSeen = planes[0].position.y; rollGaps.clear(); rollLag = 0; { std::lock_guard l(glide.m); glide.shorts = glide.wrong = 0; }
+  if (!rollLink) { rollLink = [self displayLinkWithTarget:self selector:@selector(rolling:)]; [rollLink addToRunLoop:NSRunLoop.mainRunLoop forMode:NSRunLoopCommonModes]; } rollLast = rollWas = rollT; rollEnd = 0; rollMoves = 0; rollLink.paused = NO;
+}
+- (void)rolling:(CADisplayLink*)k {
+  if (!rollN) return; const double now = nowMs(); const int most = rollN->second, due = std::min(most, (int)((now - rollT) * .12) + 1); CGFloat y = planes[0].position.y; bool own; { std::lock_guard l(glide.m); own = !glide.window; } if (own) y -= 1e6 * (frames + 1);  // something inside the page scrolls: count the pictures
+  if (y != rollSeen) { rollMoves++; rollGaps.push_back(now - rollLast); rollLast = now; rollSeen = y; } { std::lock_guard l(glide.m); if (own) ; else if (rollN->first > 0 ? glide.at >= glide.most : glide.at <= 0) { rollEnd += now - rollWas; rollLast = now; } else rollLag = std::max(rollLag, std::fabs((glide.at + glide.sent - glide.done) / glide.points + y)); rollWas = now; }
+  if (due > rollI) { [self scroll:rollAt x:0 y:rollN->first * (due - rollI) mods:0 phase:rollI ? 1 : 4]; rollI = due; return; }
+  k.paused = YES; rollN = nullptr; auto g = rollGaps; std::sort(g.begin(), g.end()); auto over = [&](double t) { return (int)(g.end() - std::upper_bound(g.begin(), g.end(), t)); }; double stuck = 0; for (double x : g) stuck += std::max(0., x - 16.7); long sh, wr; { std::lock_guard l(glide.m); sh = glide.shorts; wr = glide.wrong; }
+  printf("roll: %.0f ms, picture moved %.0f times/s, still >17ms %d, >33ms %d, >50ms %d, >100ms %d, longest %.0f ms, stuck %.0f ms, furthest behind %.0f px, short of squares %ld, wrong guesses %ld, at the end of the page %.0f ms, screen %.0f/s\n", now - rollT, rollMoves * 1000. / (now - rollT), over(17), over(33), over(50), over(100), g.empty() ? 0 : g.back(), stuck, rollLag, sh, wr, rollEnd, 1 / std::max(.001, k.targetTimestamp - k.timestamp)); fflush(stdout);
+}
+- (void)rightMouseDown:(NSEvent*)e {
+  NSPoint p = [self at:e]; Str pic, href; bool ready = false; { auto g = self.page; if (!g) return; [self moved]; bool ours = g->mouseDown(p.x, p.y, 2, 1, mods(e)); g->mouseUp(p.x, p.y, 2, 1, mods(e)); client->publish(); if (!ours) return; href = g->linkAt(p.x, p.y, pic); auto im = pic.empty() ? nullptr : g->images.peek(pic); ready = im && im->state == facet::Image::Ready; } NSMenu* m = [NSMenu new];
+  auto add = [&](NSString* s, SEL a, id target, NSString* o = nil) { NSMenuItem* i = [m addItemWithTitle:s action:a keyEquivalent:@""]; i.target = target; i.representedObject = o; }; auto line = [&] { if (m.numberOfItems) [m addItem:NSMenuItem.separatorItem]; };
+  if (sv(href).starts_with("http")) { add(@"Open Link in Default Browser", @selector(openLink:), self, ns(href)); add(@"Copy Link", @selector(copyLink:), self, ns(href)); }
+  if (ready) { line(); add(@"Copy Image", @selector(copyImage:), self, ns(pic)); add(@"Save Image…", @selector(saveImage:), self, ns(pic)); }
+  if (st.editing) { line(); add(@"Cut", @selector(cut:), self); add(@"Copy", @selector(copy:), self); add(@"Paste", @selector(paste:), self); add(@"Select All", @selector(selectAll:), self); } else if (st.copyable) { line(); add(@"Copy", @selector(copy:), self); }
+  if (!m.numberOfItems) { FTController* c = client->app; add(@"Back", @selector(goBack:), c); add(@"Forward", @selector(goForward:), c); add(@"Reload", @selector(reload:), c); }
+  [NSMenu popUpContextMenu:m withEvent:e forView:self];
+}
+- (BOOL)validateMenuItem:(NSMenuItem*)i {
+  if (!client) return NO; SEL a = i.action; bool ed = st.editing; if (a == @selector(copy:)) return st.copyable; if (a == @selector(cut:)) return ed && st.copyable; if (a == @selector(undo:) || a == @selector(redo:)) return ed;
+  if (a == @selector(paste:) || a == @selector(pasteAsPlainText:)) return ed && [NSPasteboard.generalPasteboard availableTypeFromArray:@[NSPasteboardTypeString, NSPasteboardTypeFileURL, NSPasteboardTypePNG, NSPasteboardTypeTIFF]] != nil; return YES;
+}
+- (void)copyImage:(NSMenuItem*)i { TELL(images.bytes(str((NSString*)i.representedObject), [](NSData* d) { onMain(^{ if (NSImage* x = d ? [[NSImage alloc] initWithData:d] : nil) { NSPasteboard* b = NSPasteboard.generalPasteboard; [b clearContents]; [b writeObjects:@[x]]; } else NSBeep(); }); })); }
+- (void)saveImage:(NSMenuItem*)i {
+  __weak FTView* me = self; TELL(images.bytes(str((NSString*)i.representedObject), [me](NSData* d) { if (!d) { NSBeep(); return; } const uint8_t* q = (const uint8_t*)d.bytes; NSString* x = d.length > 12 && q[0] == 0x89 ? @"png" : d.length > 12 && q[0] == 'G' ? @"gif" : d.length > 12 && !memcmp(q + 8, "WEBP", 4) ? @"webp" : @"jpg";
+  if (FTView* v = me) v->client->saveFile(d, str([@"Photo." stringByAppendingString:x])); }));
+}
+- (void)openLink:(NSMenuItem*)i { [NSWorkspace.sharedWorkspace openURL:[NSURL URLWithString:i.representedObject]]; }
+- (void)copyLink:(NSMenuItem*)i { client->setClipboard(str((NSString*)i.representedObject)); }
+- (NSDragOperation)draggingEntered:(id<NSDraggingInfo>)s { return NSDragOperationCopy; }
+- (BOOL)performDragOperation:(id<NSDraggingInfo>)s { std::vector<Str> l; for (NSURL* u in [s.draggingPasteboard readObjectsForClasses:@[NSURL.class] options:@{NSPasteboardURLReadingFileURLsOnlyKey: @YES}]) l.push_back(str(u.path)); if (l.empty()) return NO; NSPoint p = [self convertPoint:s.draggingLocation fromView:nil]; TELL(dropFiles(p.x / zoom, p.y / zoom, l)); return YES; }
+// ---- keyboard: the page sees keydown first; then macOS text input turns keys into text, marked text or editing commands
+static void keyNames(NSEvent* e, Str& key, Str& code, int& kc) {
+  struct K { int vk; const char* key; const char* code; int kc; }; static const K T_[] = {{36, "Enter", "Enter", 13}, {76, "Enter", "NumpadEnter", 13}, {48, "Tab", "Tab", 9}, {49, " ", "Space", 32}, {51, "Backspace", "Backspace", 8}, {117, "Delete", "Delete", 46}, {53, "Escape", "Escape", 27}, {123, "ArrowLeft", "ArrowLeft", 37}, {124, "ArrowRight", "ArrowRight", 39}, {125, "ArrowDown", "ArrowDown", 40}, {126, "ArrowUp", "ArrowUp", 38}, {115, "Home", "Home", 36}, {119, "End", "End", 35}, {116, "PageUp", "PageUp", 33}, {121, "PageDown", "PageDown", 34}, {56, "Shift", "ShiftLeft", 16}, {60, "Shift", "ShiftRight", 16}, {59, "Control", "ControlLeft", 17}, {58, "Alt", "AltLeft", 18}, {61, "Alt", "AltRight", 18}, {55, "Meta", "MetaLeft", 91}, {54, "Meta", "MetaRight", 93}, {57, "CapsLock", "CapsLock", 20}};
+  for (auto& k : T_) if (k.vk == e.keyCode) { key = k.key; code = k.code; kc = k.kc; return; }
+  static const char* L[] = {"KeyA", "KeyS", "KeyD", "KeyF", "KeyH", "KeyG", "KeyZ", "KeyX", "KeyC", "KeyV", "IntlBackslash", "KeyB", "KeyQ", "KeyW", "KeyE", "KeyR", "KeyY", "KeyT", "Digit1", "Digit2", "Digit3", "Digit4", "Digit6", "Digit5", "Equal", "Digit9", "Digit7", "Minus", "Digit8", "Digit0", "BracketRight", "KeyO", "KeyU", "BracketLeft", "KeyI", "KeyP", "", "KeyL", "KeyJ", "Quote", "KeyK", "Semicolon", "Backslash", "Comma", "Slash", "KeyN", "KeyM", "Period", "", "", "Backquote"};
+  code = e.keyCode < 51 ? L[e.keyCode] : ""; key = str(e.modifierFlags & (NSEventModifierFlagControl | NSEventModifierFlagCommand) ? e.charactersIgnoringModifiers : e.characters); if (key.empty()) { key = "Dead"; kc = 229; return; }
+  if (sv(code).starts_with("Key")) kc = code[3]; else if (sv(code).starts_with("Digit")) kc = code[5]; else { static const std::unordered_map<Str, int> O = {{"Minus", 189}, {"Equal", 187}, {"BracketLeft", 219}, {"BracketRight", 221}, {"Semicolon", 186}, {"Quote", 222}, {"Backslash", 220}, {"Comma", 188}, {"Period", 190}, {"Slash", 191}, {"Backquote", 192}}; auto i = O.find(code); kc = i == O.end() ? 0 : i->second; }
+}
+- (void)keyDown:(NSEvent*)e {
+  Str k, c; int kc = 0; keyNames(e, k, c, kc); auto p = self.page; if (!p) return; p->input(); if (marked) { [self interpretKeyEvents:@[e]]; return; }
+  if (p->key(true, k, c, kc, mods(e), e.isARepeat)) { client->publish(); return; } if (p->isEditing()) { client->publish(); [self interpretKeyEvents:@[e]]; client->publish(); }
+}
+- (void)keyUp:(NSEvent*)e { Str k, c; int kc = 0; keyNames(e, k, c, kc); TELL(key(false, k, c, kc, mods(e), false)); }
+- (void)flagsChanged:(NSEvent*)e { Str k, c; int kc = 0; keyNames(e, k, c, kc); static const std::unordered_map<Str, NSEventModifierFlags> F = {{"Shift", NSEventModifierFlagShift}, {"Control", NSEventModifierFlagControl}, {"Alt", NSEventModifierFlagOption}, {"Meta", NSEventModifierFlagCommand}}; auto i = F.find(k); if (i != F.end()) TELL(key((e.modifierFlags & i->second) != 0, k, c, kc, mods(e), false)); }
+- (void)insertText:(id)s replacementRange:(NSRange)r { NSString* t = [s isKindOfClass:NSAttributedString.class] ? [s string] : s; if (marked) { marked = nil; TELL(commitComposition(str(t))); } else TELL(insertText(str(t))); }
+- (void)setMarkedText:(id)s selectedRange:(NSRange)sel replacementRange:(NSRange)r { NSString* t = [s isKindOfClass:NSAttributedString.class] ? [s string] : s; marked = t.length ? t : nil; markedSel = sel; TELL(setComposition(str(t))); }
+- (void)unmarkText { if (!marked) return; NSString* t = marked; marked = nil; TELL(commitComposition(str(t))); [self.inputContext discardMarkedText]; }
+- (BOOL)hasMarkedText { return marked != nil; }
+- (NSRange)markedRange { return marked ? NSMakeRange(0, marked.length) : NSMakeRange(NSNotFound, 0); }
+- (NSRange)selectedRange { return marked ? markedSel : st.editing ? NSMakeRange(0, 0) : NSMakeRange(NSNotFound, 0); }
+- (NSArray*)validAttributesForMarkedText { return @[]; }
+- (NSAttributedString*)attributedSubstringForProposedRange:(NSRange)r actualRange:(NSRangePointer)a { return nil; }
+- (NSUInteger)characterIndexForPoint:(NSPoint)p { return NSNotFound; }
+- (NSRect)firstRectForCharacterRange:(NSRange)r actualRange:(NSRangePointer)a { return [self.window convertRectToScreen:[self convertRect:NSMakeRect(st.cx * zoom, st.cy * zoom, std::max(1.f, st.cw) * zoom, st.ch * zoom) toView:nil]]; }
+- (void)doCommandBySelector:(SEL)s { NSString* n = NSStringFromSelector(s); if ([n hasSuffix:@":"]) n = [n substringToIndex:n.length - 1]; TELL(command(str(n))); }
+- (NSTextInputContext*)inputContext { return st.editing ? [super inputContext] : nil; }
+- (void)copy:(id)s { Str t; if (auto p = self.page) t = p->copy(false); if (!t.empty()) client->setClipboard(t); }
+- (void)cut:(id)s { Str t; if (auto p = self.page) t = p->copy(true); if (!t.empty()) client->setClipboard(t); }
+- (void)paste:(id)s {
+  NSPasteboard* b = NSPasteboard.generalPasteboard; NSString* t = [b stringForType:NSPasteboardTypeString]; std::vector<Str> files; NSString* mine = nil; auto p = self.page; if (!p) return; p->input();
+  for (NSURL* u in [b readObjectsForClasses:@[NSURL.class] options:@{NSPasteboardURLReadingFileURLsOnlyKey: @YES}]) files.push_back(str(u.path));
+  if (files.empty() && !t) if (NSData* d = [b dataForType:NSPasteboardTypePNG] ?: [[NSBitmapImageRep imageRepWithData:[b dataForType:NSPasteboardTypeTIFF] ?: NSData.data] representationUsingType:NSBitmapImageFileTypePNG properties:@{}]) { mine = [ns(p->tempDir()) stringByAppendingPathComponent:@"image.png"]; [d writeToFile:mine atomically:YES]; files.push_back(str(mine)); }
+  if (!files.empty()) { p->pasteFiles(files); if (mine) [NSFileManager.defaultManager removeItemAtPath:mine error:nil]; } else if (t) p->paste(str(t), str([b stringForType:NSPasteboardTypeHTML]));
+}
+- (void)pasteAsPlainText:(id)s { if (NSString* t = [NSPasteboard.generalPasteboard stringForType:NSPasteboardTypeString]) TELL(paste(str(t), "")); }
+- (void)selectAll:(id)s { TELL(selectAll()); }
+- (void)undo:(id)s { TELL(command("undo")); }
+- (void)redo:(id)s { TELL(command("redo")); }
+- (void)pick:(NSMenuItem*)i { popupPick = (int)i.tag; }
+// ---- accessibility: expose the page's text so VoiceOver can at least read it
+- (BOOL)isAccessibilityElement { return YES; }
+- (NSAccessibilityRole)accessibilityRole { return NSAccessibilityTextAreaRole; }
+- (NSString*)accessibilityLabel { return @"Web page"; }
+- (id)accessibilityValue { auto p = self.page; return p ? ns(p->dumpText()) : @""; }
+@end
+
+// ---- PageClient: called with the page held, mostly on the engine's thread; whatever touches the window goes to the main one
+static void putMovie(FTView* view, void* key, AVPlayer* pl, facet::Rect r, Fit fit, bool shown, bool front) {
+  [CATransaction begin]; [CATransaction setDisableActions:YES]; struct End { ~End() { [CATransaction commit]; } } end; auto& m = view->movie; auto it = m.find(key); if (!pl) { if (it != m.end()) { it->second.player = nil; [it->second removeFromSuperlayer]; m.erase(it); } return; }
+  AVPlayerLayer* l = it == m.end() ? nil : it->second; if (!l) { if (!shown) return; l = [AVPlayerLayer playerLayerWithPlayer:pl]; l.actions = @{@"bounds": NSNull.null, @"position": NSNull.null, @"hidden": NSNull.null}; m[key] = l; } if (CALayer* in = view->movies[front]; l.superlayer != in) [in addSublayer:l]; if (l.player != pl) l.player = pl;
+  CGFloat z = view->zoom; CGRect f = CGRectMake(r.x * z, r.y * z, r.w * z, r.h * z); if (!CGRectEqualToRect(l.frame, f)) l.frame = f; l.videoGravity = fit == Fit::Cover ? AVLayerVideoGravityResizeAspectFill : fit == Fit::Fill ? AVLayerVideoGravityResize : AVLayerVideoGravityResizeAspect; l.hidden = !shown;
+}
+void Client::scheduleFrame() { [view needFrame]; }
+// Called with the page held.
+void Client::publish() {
+  Page* p = page.get(); if (!p) return; State s{p->url(), p->title(), p->isLoading(), p->canGo(-1), p->canGo(1), p->isEditing(), p->canCopy(), p->isPassword()}; if (s.editing) { facet::Rect c = p->caretRect(); s.cx = c.x; s.cy = c.y; s.cw = c.w; s.ch = c.h; } if (s == told) return;
+  const bool bar = s.url != told.url || s.title != told.title || s.loading != told.loading || s.back != told.back || s.fwd != told.fwd; told = s; FTView* v = view; FTController* c = app; onMain(^{ v->st = s; if (bar) [c syncState]; });
+}
+void Client::titleChanged(const Str&) { publish(); } void Client::urlChanged(const Str&) { publish(); } void Client::loading(bool on) { FTView* v = view; onMain(^{ [v progress:on]; }); publish(); }
+void Client::openExternal(const Str& u) { NSURL* x = [NSURL URLWithString:ns(u)]; if ([@[@"http", @"https", @"mailto"] containsObject:x.scheme.lowercaseString ?: @""]) onMain(^{ [NSWorkspace.sharedWorkspace openURL:x]; }); }
+void Client::console(const Str& l, const Str& m) { compat.add(l, m); if (aid("FACET_CONSOLE")) fprintf(stderr, "[%s] %s\n", l.c_str(), m.substr(0, 500).c_str()); }
+void Client::cursor(Cursor k) { NSCursor* c = NSCursor.arrowCursor; switch (k) { case Cursor::Pointer: c = NSCursor.pointingHandCursor; break; case Cursor::Text: c = NSCursor.IBeamCursor; break; case Cursor::NotAllowed: c = NSCursor.operationNotAllowedCursor; break; case Cursor::Grab: case Cursor::Move: c = NSCursor.openHandCursor; break; case Cursor::Grabbing: c = NSCursor.closedHandCursor; break; case Cursor::ColResize: c = NSCursor.resizeLeftRightCursor; break; case Cursor::RowResize: c = NSCursor.resizeUpDownCursor; break; case Cursor::Crosshair: c = NSCursor.crosshairCursor; break; default: break; } FTView* v = view; onMain(^{ v->cur = c; [c set]; }); }
+bool Client::dialog(const Str& kind, const Str& msg) {
+  if (!NSThread.isMainThread) { __block bool r = false; Str a = kind, b = msg; askOnMain(^{ r = this->dialog(a, b); }); return r; } const Str &k = kind, &m = msg;
+  if (k == "leave") { if (aid("FACET_SNAPSHOT")) return true; NSAlert* a = [NSAlert new]; a.messageText = @"Leave this page?"; a.informativeText = @"What you were writing or uploading here may be lost."; [a addButtonWithTitle:@"Leave"]; [a addButtonWithTitle:@"Stay"]; return [a runModal] == NSAlertFirstButtonReturn; }
+  NSAlert* a = [NSAlert new]; a.messageText = ns(m); a.informativeText = @"Message from Facebook"; [a addButtonWithTitle:@"OK"]; if (k != "alert") [a addButtonWithTitle:@"Cancel"]; return [a runModal] == NSAlertFirstButtonReturn;
+}
+void Client::saveFile(NSData* d, const Str& file) {
+  if (!NSThread.isMainThread) { Str f = file; onMain(^{ this->saveFile(d, f); }); return; } const Str& name = file;
+  NSSavePanel* s = [NSSavePanel savePanel]; NSString* n = ns(name).lastPathComponent; s.nameFieldStringValue = n.length ? n : @"Download"; [s beginSheetModalForWindow:view.window completionHandler:^(NSModalResponse r) { if (r != NSModalResponseOK) return; NSError* er = nil; if (![d writeToURL:s.URL options:NSDataWritingAtomic error:&er]) { [[NSAlert alertWithError:er] runModal]; return; } [s.URL setResourceValue:@{(id)kLSQuarantineTypeKey: (id)kLSQuarantineTypeWebDownload} forKey:NSURLQuarantinePropertiesKey error:nil]; }];
+}
+void Client::setClipboard(const Str& s) { if (!NSThread.isMainThread) { Str t = s; onMain(^{ this->setClipboard(t); }); return; } NSPasteboard* b = NSPasteboard.generalPasteboard; [b clearContents]; [b setString:ns(s) forType:NSPasteboardTypeString]; }
+void Client::pickFiles(bool multi, const Str& kinds, std::function<void(std::vector<Str>)> cb) {
+  if (!NSThread.isMainThread) { Str k = kinds; onMain(^{ this->pickFiles(multi, k, cb); }); return; } const Str& accept = kinds;
+  NSOpenPanel* o = [NSOpenPanel openPanel]; o.allowsMultipleSelection = multi; NSMutableArray* ty = [NSMutableArray new]; for (sv a : splitTop(accept, ',')) { a = trim(a); UTType* t = a == "image/*" ? UTTypeImage : a == "video/*" ? UTTypeMovie : a == "audio/*" ? UTTypeAudio : a.starts_with(".") ? [UTType typeWithFilenameExtension:ns(Str(a.substr(1)))] : [UTType typeWithMIMEType:ns(Str(a))]; if (t) [ty addObject:t]; } if (ty.count) o.allowedContentTypes = ty;
+  [o beginSheetModalForWindow:view.window completionHandler:^(NSModalResponse r) { std::vector<Str> l; if (r == NSModalResponseOK) for (NSURL* u in o.URLs) l.push_back(str(u.path)); soon(^{ cb(l); }); }];
+}
+void Client::popupMenu(const std::vector<Str>& items, int sel, facet::Rect at, std::function<void(int)> cb) { if (!NSThread.isMainThread) { auto l = items; onMain(^{ this->popupMenu(l, sel, at, cb); }); return; } FTView* v = view; NSMenu* m = [NSMenu new]; m.autoenablesItems = NO; for (size_t i = 0; i < items.size(); i++) { NSMenuItem* x = [m addItemWithTitle:ns(items[i]) action:@selector(pick:) keyEquivalent:@""]; x.target = v; x.tag = (NSInteger)i; x.state = (int)i == sel; } v->popupPick = -1; dispatch_async(dispatch_get_main_queue(), ^{ [m popUpMenuPositioningItem:sel >= 0 && sel < m.numberOfItems ? [m itemAtIndex:sel] : nil atLocation:NSMakePoint(at.x * v->zoom, at.y * v->zoom) inView:v]; dispatch_async(dispatch_get_main_queue(), ^{ int k = v->popupPick; soon(^{ cb(k); }); }); }); }
+void Client::placeVideo(void* key, AVPlayer* pl, facet::Rect r, Fit fit, bool shown, bool front) {
+  auto it = spots.find(key); if (!pl) { if (it == spots.end()) return; spots.erase(it); } else { if (it != spots.end()) { Spot& s = it->second; if (s.pl == pl && s.fit == fit && s.shown == shown && s.front == front && s.r.x == r.x && s.r.y == r.y && s.r.w == r.w && s.r.h == r.h) return; } else if (!shown) return; spots[key] = {pl, r, fit, shown, front}; }
+  FTView* v = view; onMain(^{ putMovie(v, key, pl, r, fit, shown, front); });
+}
+void Client::fullscreen(bool on) { if (!NSThread.isMainThread) { onMain(^{ this->fullscreen(on); }); return; } NSWindow* w = view.window; bool is = w.styleMask & NSWindowStyleMaskFullScreen; if (on && !askedFull) wasFull = is; askedFull = on; w.toolbar.visible = !on; if (testing()) return; if (on ? !is : is && !wasFull) [w toggleFullScreen:nil]; }
+// While a password is being typed, other programs cannot read the keys.
+static void secureTyping(bool on) { static bool now = false; if (on == now) return; now = on; on ? EnableSecureEventInput() : DisableSecureEventInput(); }
+void Client::editingChanged() { publish(); FTView* v = view; onMain(^{ if (v->marked) { v->marked = nil; [v.inputContext discardMarkedText]; } secureTyping(v->st.password && this->focused()); }); }
+bool Client::visible() { return view && !view->covered; } bool Client::focused() { return isFocused; }
+void Client::screenSize(float& w, float& h) { w = screenW; h = screenH; }
+Str Client::notify(const Str& op, const std::vector<Str>& a, std::function<void(Str)> cb) {
+  FTController* c = app; if (!NSBundle.mainBundle.bundleIdentifier) return "denied"; UNUserNotificationCenter* u = UNUserNotificationCenter.currentNotificationCenter;
+  if (op == "request") { [u requestAuthorizationWithOptions:UNAuthorizationOptionAlert | UNAuthorizationOptionSound | UNAuthorizationOptionBadge completionHandler:^(BOOL ok, NSError*) { this->allowed = ok; this->denied = !ok; soon(^{ cb(ok ? "granted" : "denied"); }); }]; return ""; }
+  if (op == "show") {
+    if (!allowed) return ""; NSString* id_ = NSUUID.UUID.UUIDString; UNMutableNotificationContent* n = [UNMutableNotificationContent new]; n.title = ns(a.size() > 0 ? a[0] : ""); n.body = ns(a.size() > 1 ? a[1] : ""); n.sound = UNNotificationSound.defaultSound; if (a.size() > 2 && !a[2].empty()) n.threadIdentifier = ns(a[2]);
+    onMain(^{ if (c.noteCallbacks.count > 200) [c.noteCallbacks removeAllObjects]; c.noteCallbacks[id_] = ^{ soon(^{ cb("click"); }); }; }); [u addNotificationRequest:[UNNotificationRequest requestWithIdentifier:id_ content:n trigger:nil] withCompletionHandler:nil]; soon(^{ cb("show"); }); return str(id_); }
+  if (op == "close") { if (!a.empty() && !a[0].empty()) [u removeDeliveredNotificationsWithIdentifiers:@[ns(a[0])]]; return ""; }
+  return allowed ? "granted" : denied ? "denied" : "default";
+}
+
+// The four places people go. In-page links are used when the page has them, so moving around does not reload everything.
+struct Place { NSString *title, *symbol, *path; }; static const Place kPlaces[] = {{@"Home", @"house", @"/"}, {@"Reels", @"play.rectangle", @"/reel/"}, {@"Messages", @"message", @"/messages/"}, {@"Notifications", @"bell", @"/notifications"}};
+static NSString* cleanTitle(NSString* t) { NSRange r = [t rangeOfString:@"^\\(\\d+\\+?\\)\\s*" options:NSRegularExpressionSearch]; if (r.location == 0) t = [t substringFromIndex:r.length]; for (NSString* s in @[@" | Facebook", @" - Facebook", @" – Facebook"]) if ([t hasSuffix:s] && t.length > s.length) t = [t substringToIndex:t.length - s.length]; return t.length ? t : @"Facet"; }
+
+@implementation FTController { NSToolbarItem *back_, *fwd_, *reload_; NSToolbarItemGroup* places_; FTHint* note_; NSVisualEffectView* findBar_; NSSearchField* findField_; NSTextField* findCount_; dispatch_source_t pressure_; int wasLoading_, unread_, noteSeq_; nw_path_monitor_t paths_; NSString* first_; }
+- (Held)page { return [self.view page]; }
+- (void)applicationDidFinishLaunching:(NSNotification*)n {
+  self.noteCallbacks = [NSMutableDictionary new];
+  [self buildMenu]; int W = 1280, H = 860; if (const char* z = aid("FACET_SIZE")) sscanf(z, "%dx%d", &W, &H); NSRect f = NSMakeRect(0, 0, W, H); self.window = [[NSWindow alloc] initWithContentRect:f styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskMiniaturizable | NSWindowStyleMaskResizable backing:NSBackingStoreBuffered defer:NO];
+  NSWindow* w = self.window; w.title = @"Facet"; w.releasedWhenClosed = NO; w.delegate = self; w.minSize = NSMakeSize(560, 400); w.tabbingMode = NSWindowTabbingModeDisallowed; w.collectionBehavior = NSWindowCollectionBehaviorFullScreenPrimary; w.titlebarAppearsTransparent = YES; w.titlebarSeparatorStyle = NSTitlebarSeparatorStyleNone;
+  NSToolbar* t = [[NSToolbar alloc] initWithIdentifier:@"main2"]; t.delegate = self; t.displayMode = NSToolbarDisplayModeIconOnly; t.allowsUserCustomization = NO; w.toolbar = t; w.toolbarStyle = NSWindowToolbarStyleUnifiedCompact;
+  NSView* box = [[NSView alloc] initWithFrame:f]; self.view = [[FTView alloc] initWithFrame:f]; self.view.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable; [box addSubview:self.view]; self.view->arrow = [[FTHint alloc] initWithSize:NSMakeSize(44, 44)]; note_ = [[FTHint alloc] initWithSize:NSMakeSize(76, 34)]; [box addSubview:self.view->arrow]; [box addSubview:note_];
+  w.contentView = box; [w center]; if (!testing()) w.frameAutosaveName = @"main"; double z = testing() ? 1 : [NSUserDefaults.standardUserDefaults doubleForKey:@"zoom"]; if (z >= .5 && z <= 3) self.view->zoom = z;
+  [self tint:self.view.dark ? 0x1c1d1e : 0xffffff]; self.view->topColor = 0; [self.view start]; self.view->client->app = self; if (NSBundle.mainBundle.bundleIdentifier) { UNUserNotificationCenter* u = UNUserNotificationCenter.currentNotificationCenter; u.delegate = self; Client* k = self.view->client.get(); [u getNotificationSettingsWithCompletionHandler:^(UNNotificationSettings* s) { k->allowed = s.authorizationStatus == UNAuthorizationStatusAuthorized; k->denied = s.authorizationStatus == UNAuthorizationStatusDenied; }]; }
+  [w makeKeyAndOrderFront:nil]; [w makeFirstResponder:self.view]; [NSApp activate]; [self.view seenChanged];
+  [NSApp addObserver:self forKeyPath:@"effectiveAppearance" options:0 context:nil]; [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(scrollersChanged:) name:NSPreferredScrollerStyleDidChangeNotification object:nil];
+  pressure_ = dispatch_source_create(DISPATCH_SOURCE_TYPE_MEMORYPRESSURE, 0, DISPATCH_MEMORYPRESSURE_WARN | DISPATCH_MEMORYPRESSURE_CRITICAL, dispatch_get_main_queue()); __weak FTController* me = self; dispatch_source_set_event_handler(pressure_, ^{ FTView* v = me.view; if (v) soon(^{ v->client->page->slim(true); }); }); dispatch_resume(pressure_);
+  [NSWorkspace.sharedWorkspace.notificationCenter addObserver:self selector:@selector(scrollersChanged:) name:NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification object:nil];
+  paths_ = nw_path_monitor_create(); nw_path_monitor_set_queue(paths_, dispatch_get_main_queue()); nw_path_monitor_set_update_handler(paths_, ^(nw_path_t p) { const bool on = nw_path_get_status(p) != nw_path_status_unsatisfied; FTView* v = me.view; if (v) soon(^{ v->client->page->setOnline(on); }); }); nw_path_monitor_start(paths_);
+  const char* u = aid("FACET_URL"); if (self.view->st.url.empty() && !self.view->st.loading) [self open:u ? @(u) : first_ ?: kHome]; if (aid("FACET_SNAPSHOT")) [self snapshots];
+}
+- (void)observeValueForKeyPath:(NSString*)k ofObject:(id)o change:(NSDictionary*)c context:(void*)x { [self.view sync]; }
+- (void)scrollersChanged:(NSNotification*)n { [self.view sync]; }
+// The title bar takes the colour of the page's top edge, so the two read as one surface.
+- (void)tint:(uint32_t)c {
+  double r = (c >> 16 & 255) / 255., g = (c >> 8 & 255) / 255., b = (c & 255) / 255.; bool dark = r * .3 + g * .59 + b * .11 < .55; self.window.backgroundColor = [NSColor colorWithSRGBRed:r green:g blue:b alpha:1]; NSAppearanceName n = dark ? NSAppearanceNameDarkAqua : NSAppearanceNameAqua; if (![self.window.appearance.name isEqual:n]) self.window.appearance = [NSAppearance appearanceNamed:n];
+}
+// Development aid: writes the window to a PNG after FACET_WAIT seconds, then quits.
+- (void)typeKeys:(NSString*)spec {  // "x,y,text": a real click and real key events through AppKit
+  NSArray* a = [spec componentsSeparatedByString:@","]; NSPoint p = [self.view convertPoint:NSMakePoint([a[0] doubleValue], [a[1] doubleValue]) toView:nil]; NSInteger n = self.window.windowNumber;
+  for (NSEventType t : {NSEventTypeLeftMouseDown, NSEventTypeLeftMouseUp}) { NSEvent* e = [NSEvent mouseEventWithType:t location:p modifierFlags:0 timestamp:0 windowNumber:n context:nil eventNumber:0 clickCount:1 pressure:1]; t == NSEventTypeLeftMouseDown ? [self.view mouseDown:e] : [self.view mouseUp:e]; }
+  NSString* s = a[2]; for (NSUInteger i = 0; i < s.length; i++) { NSString* c = [s substringWithRange:NSMakeRange(i, 1)]; unsigned short k = [c isEqual:@"<"] ? 51 : [c isEqual:@"|"] ? 36 : 0; if (k) c = k == 51 ? @"\x7f" : @"\r"; for (NSEventType t : {NSEventTypeKeyDown, NSEventTypeKeyUp}) { NSEvent* e = [NSEvent keyEventWithType:t location:p modifierFlags:0 timestamp:0 windowNumber:n context:nil characters:c charactersIgnoringModifiers:c isARepeat:NO keyCode:k]; t == NSEventTypeKeyDown ? [self.view keyDown:e] : [self.view keyUp:e]; } }
+}
+- (void)shot:(NSString*)path { using F = CGImageRef (*)(CGRect, uint32_t, uint32_t, uint32_t); F cap = (F)dlsym(RTLD_DEFAULT, "CGWindowListCreateImage"); CGImageRef i = cap ? cap(CGRectNull, 8, (uint32_t)self.window.windowNumber, 1) : nullptr; if (i) { [[[[NSBitmapImageRep alloc] initWithCGImage:i] representationUsingType:NSBitmapImageFileTypePNG properties:@{}] writeToFile:path atomically:YES]; CGImageRelease(i); } }
+// FACET_STEPS: one "seconds verb argument" per line. Verbs: click (selector or x,y), js, menu (item title), find, sound, shot, state.
+- (void)steps:(NSString*)all {
+  for (NSString* l in [all componentsSeparatedByString:@"\n"]) {
+    NSArray* a = [l componentsSeparatedByString:@" "]; if (a.count < 2) continue; NSString *v = a[1], *arg = a.count > 2 ? [l substringFromIndex:[a[0] length] + v.length + 2] : @"";
+    dispatch_after(dispatch_time(0, [a[0] doubleValue] * 1e9), dispatch_get_main_queue(), ^{
+      Str o; float x = 0, y = 0;
+      if ([v isEqual:@"click"]) { if (sscanf(arg.UTF8String, "%f,%f", &x, &y) != 2) { TELL(eval("(()=>{const e=document.querySelector(`" + str(arg) + "`);if(!e)return '';const r=e.getBoundingClientRect();return (r.left+r.width/2)+','+(r.top+r.height/2)})()", &o)); if (sscanf(o.c_str(), "%f,%f", &x, &y) != 2) { printf("no element %s\n", arg.UTF8String); fflush(stdout); return; } } [self typeKeys:[NSString stringWithFormat:@"%f,%f,", x, y]]; }
+      else if ([v isEqual:@"home"]) printf("home %s: %s\n", arg.UTF8String, isHome(str(arg)) ? "yes" : "no"); else if ([v isEqual:@"js"]) { TELL(eval(str(arg), &o)); printf("%s\n", o.c_str()); } else if ([v isEqual:@"menu"]) { __block NSMenuItem* hit = nil; __block __weak void (^walk_)(NSMenu*); void (^walk)(NSMenu*); walk_ = walk = ^(NSMenu* m) { [m update]; for (NSMenuItem* i in m.itemArray) { if ([i.title isEqual:arg]) hit = i; if (i.submenu) walk_(i.submenu); } }; walk(NSApp.mainMenu); printf("menu %s: %s\n", arg.UTF8String, !hit ? "missing" : hit.enabled ? "done" : "greyed"); if (hit.enabled) [NSApp sendAction:hit.action to:hit.target from:hit]; } else if ([v isEqual:@"find"]) { [self showFind:nil]; self->findField_.stringValue = arg; [self findNow:0]; printf("find %s: %s\n", arg.UTF8String, self->findCount_.stringValue.UTF8String); } else if ([v isEqual:@"roll"]) [self.view roll:arg]; else if ([v isEqual:@"sound"]) printf("sound: %s\n", meterRead().c_str()); else if ([v isEqual:@"shot"]) [self shot:arg];
+      else if ([v isEqual:@"state"]) { task_vm_info_data_t vi{}; mach_msg_type_number_t n = TASK_VM_INFO_COUNT; task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&vi, &n); rusage ru{}; getrusage(RUSAGE_SELF, &ru); malloc_statistics_t ms{}; malloc_zone_statistics(malloc_default_zone(), &ms); printf("memory %.1f MB (engine %.1f in use, JavaScript and system the rest) peak %.1f MB, cpu %.2f s\n", vi.phys_footprint / 1048576., ms.size_in_use / 1048576., vi.ledger_phys_footprint_peak / 1048576., ru.ru_utime.tv_sec + ru.ru_stime.tv_sec + (ru.ru_utime.tv_usec + ru.ru_stime.tv_usec) / 1e6); } if ([v isEqual:@"state"]) if (auto held_ = self.page) printf("window %s, %s, frames %ld, tiles %.1f MB, link %s\n", self.view->covered ? "covered" : "visible", NSApp.isActive ? "active" : "inactive", self.view->frames.load(), self.view->tiles->bytes() / 1048576., self.view->link.paused ? "paused" : "running");
+      fflush(stdout); });
+  }
+}
+- (void)snapshots { if (const char* s = aid("FACET_STEPS")) [self steps:@(s)]; double d = atof(aid("FACET_WAIT") ?: "6"); if (const char* k = aid("FACET_KEYS")) { NSString* spec = @(k); dispatch_after(dispatch_time(0, d * .3e9), dispatch_get_main_queue(), ^{ for (NSString* x in [spec componentsSeparatedByString:@";"]) [self typeKeys:x]; }); } const char* js = aid("FACET_JS"); if (js) dispatch_after(dispatch_time(0, d * .5e9), dispatch_get_main_queue(), ^{ Str o; TELL(eval(js, &o)); printf("%s\n", o.c_str()); fflush(stdout); });
+  dispatch_after(dispatch_time(0, d * 1e9), dispatch_get_main_queue(), ^{ using F = CGImageRef (*)(CGRect, uint32_t, uint32_t, uint32_t); F cap = (F)dlsym(RTLD_DEFAULT, "CGWindowListCreateImage"); CGImageRef i = cap ? cap(CGRectNull, 8, (uint32_t)self.window.windowNumber, 1) : nullptr; if (i) { [[[NSBitmapImageRep alloc] initWithCGImage:i] representationUsingType:NSBitmapImageFileTypePNG properties:@{}] ? (void)[[[[NSBitmapImageRep alloc] initWithCGImage:i] representationUsingType:NSBitmapImageFileTypePNG properties:@{}] writeToFile:@(aid("FACET_SNAPSHOT")) atomically:YES] : (void)0; } printf("badge %s title %s\n", (NSApp.dockTile.badgeLabel ?: @"-").UTF8String, self.window.title.UTF8String); printf("frames %ld avg %.1f ms worst %.1f ms capture %s\n", self.view->frames.load(), self.view->frames ? self.view->frameMs / self.view->frames : 0, self.view->worstMs, i ? "ok" : "failed"); fflush(stdout); [NSApp terminate:nil]; }); }
+- (void)open:(NSString*)u { Str s = str(u); if (!isHome(s)) { self.view->client->openExternal(s); return; } [self showWindow:nil]; TELL(load(s)); }
+- (void)showWindow:(id)s { if (!testing() || s) [self.window makeKeyAndOrderFront:nil]; }
+- (void)application:(NSApplication*)a openURLs:(NSArray<NSURL*>*)l { if (!l.count) return; if (self.view && self.view->client) [self open:l[0].absoluteString]; else first_ = l[0].absoluteString; }
+- (BOOL)applicationShouldHandleReopen:(NSApplication*)a hasVisibleWindows:(BOOL)v { [self.window makeKeyAndOrderFront:nil]; return YES; }
+- (BOOL)applicationShouldTerminateAfterLastWindowClosed:(NSApplication*)a { return NO; }  // stays open for messages and notifications, like other chat apps
+- (BOOL)applicationSupportsSecureRestorableState:(NSApplication*)a { return YES; }
+- (NSApplicationTerminateReply)applicationShouldTerminate:(NSApplication*)a { auto p = self.page; return !p || p->mayLeave() ? NSTerminateNow : NSTerminateCancel; }
+- (void)applicationWillTerminate:(NSNotification*)n { [NSApp removeObserver:self forKeyPath:@"effectiveAppearance"]; secureTyping(false); if (auto p = self.page) { takePage(); p->saveStorage(); p->pauseMedia(); [NSFileManager.defaultManager removeItemAtPath:[supportDir() stringByAppendingPathComponent:@"Profile/tmp"] error:nil]; } }  // and the page is never given back: nothing may run while the program ends
+- (void)focus:(bool)on { FTView* v = self.view; if (!v || !v->client) return; [v facts]; soon(^{ v->client->page->focusChanged(on); v->client->editingChanged(); }); }
+- (void)applicationDidBecomeActive:(NSNotification*)n { [self focus:true]; } - (void)applicationDidResignActive:(NSNotification*)n { [self focus:false]; }
+- (void)windowDidBecomeKey:(NSNotification*)n { [self focus:true]; } - (void)windowDidResignKey:(NSNotification*)n { [self focus:false]; }
+- (void)windowWillClose:(NSNotification*)n { TELL(pauseMedia()); secureTyping(false); }  // the app stays for messages, but nothing keeps playing
+- (void)windowDidEnterFullScreen:(NSNotification*)n { Client* c = self.view->client.get(); if (c && !c->askedFull && !c->wasFull && !self.window.toolbar.visible) [self.window toggleFullScreen:nil]; }
+- (void)windowDidChangeOcclusionState:(NSNotification*)n { [self.view seenChanged]; }
+- (void)windowDidExitFullScreen:(NSNotification*)n { if (auto p = self.page; p && p->fullscreenEl) p->setFullscreen(nullptr); }
+- (void)syncState {
+  if (!self.view || !self.view->client) return; const State& p = self.view->st; NSString* t = ns(p.title) ?: @""; bool keep = !t.length && p.loading; int unread = 0; sscanf(t.UTF8String, "(%d", &unread); if (unread != unread_ && !keep) { unread_ = unread; NSApp.dockTile.badgeLabel = unread > 0 ? [NSString stringWithFormat:@"%d", unread] : nil; }
+  t = cleanTitle(t); if (![self.window.title isEqual:t] && !keep) self.window.title = t; Str u = p.url, host = str([NSURL URLWithString:ns(u)].host.lowercaseString); bool usual = host.empty() || host == "facebook.com" || sv(host).ends_with(".facebook.com") || host == "messenger.com" || host == "www.messenger.com"; NSString* sub = usual ? @"" : ns(host); if (![self.window.subtitle isEqual:sub]) self.window.subtitle = sub;  // say where we are when it is not plain Facebook
+  back_.enabled = p.back; fwd_.enabled = p.fwd; int l = p.loading; if (l != wasLoading_) { wasLoading_ = l; reload_.image = [NSImage imageWithSystemSymbolName:l ? @"xmark" : @"arrow.clockwise" accessibilityDescription:l ? @"Stop" : @"Reload"]; reload_.label = reload_.toolTip = l ? @"Stop" : @"Reload"; }
+  NSString* path = [NSURLComponents componentsWithString:ns(u)].path ?: @""; int at = [path isEqual:@"/"] || [path isEqual:@"/home.php"] ? 0 : [path hasPrefix:@"/reel"] ? 1 : [path hasPrefix:@"/messages"] || sv(host).ends_with("messenger.com") ? 2 : [path hasPrefix:@"/notifications"] ? 3 : -1; if (places_.selectedIndex != at) places_.selectedIndex = at;
+}
+- (NSArray*)toolbarAllowedItemIdentifiers:(NSToolbar*)t { return @[@"back", @"forward", @"reload", NSToolbarFlexibleSpaceItemIdentifier, @"places"]; }
+- (NSArray*)toolbarDefaultItemIdentifiers:(NSToolbar*)t { return [self toolbarAllowedItemIdentifiers:t]; }
+- (NSToolbarItem*)toolbar:(NSToolbar*)t itemForItemIdentifier:(NSString*)k willBeInsertedIntoToolbar:(BOOL)f {
+  if ([k isEqual:@"places"]) {
+    NSMutableArray *im = [NSMutableArray new], *la = [NSMutableArray new]; for (auto& p : kPlaces) { [im addObject:[NSImage imageWithSystemSymbolName:p.symbol accessibilityDescription:p.title]]; [la addObject:p.title]; }
+    places_ = [NSToolbarItemGroup groupWithItemIdentifier:k images:im selectionMode:NSToolbarItemGroupSelectionModeSelectOne labels:la target:self action:@selector(place:)]; places_.selectedIndex = -1; for (size_t i = 0; i < 4; i++) places_.subitems[i].toolTip = [NSString stringWithFormat:@"%@ (⌘%zu)", kPlaces[i].title, i + 1]; return places_;
+  }
+  NSDictionary* d = @{@"back": @[@"Back", @"chevron.left", @"goBack:"], @"forward": @[@"Forward", @"chevron.right", @"goForward:"], @"reload": @[@"Reload", @"arrow.clockwise", @"reloadOrStop:"]}; NSArray* a = d[k]; if (!a) return nil;
+  NSToolbarItem* i = [[NSToolbarItem alloc] initWithItemIdentifier:k]; i.label = i.toolTip = a[0]; i.image = [NSImage imageWithSystemSymbolName:a[1] accessibilityDescription:a[0]]; i.target = self; i.action = NSSelectorFromString(a[2]); i.bordered = YES; i.autovalidates = NO; i.navigational = YES; if ([k isEqual:@"back"]) { back_ = i; i.enabled = NO; } if ([k isEqual:@"forward"]) { fwd_ = i; i.enabled = NO; } if ([k isEqual:@"reload"]) reload_ = i; return i;
+}
+- (void)visit:(int)n {
+  [self showWindow:nil]; NSString* path = kPlaces[n].path; Str o, host = str([NSURL URLWithString:ns(self.view->st.url)].host.lowercaseString); if (host == "www.facebook.com") { auto held = self.page; if (!held) return; held->input();
+    held->eval("(p=>{const a=[...document.querySelectorAll('a[href]')].find(a=>a.host===location.host&&a.pathname===p&&!a.search&&a.getClientRects().length);if(!a)return '';a.click();return 'ok'})('" + str(path) + "')", &o); }
+  if (o != "ok") [self open:[@"https://www.facebook.com" stringByAppendingString:path]]; [self.window makeFirstResponder:self.view]; [self syncState];
+}
+- (void)place:(NSToolbarItemGroup*)g { if (g.selectedIndex >= 0) [self visit:(int)g.selectedIndex]; } - (void)goPlace:(NSMenuItem*)i { [self visit:(int)i.tag]; }
+// ---- find in page
+- (void)showFind:(id)s {
+  if (!findBar_) {
+    NSView* box = self.window.contentView; NSVisualEffectView* b = findBar_ = [[NSVisualEffectView alloc] initWithFrame:NSMakeRect(box.bounds.size.width - 376, box.bounds.size.height - 52, 356, 40)]; b.material = NSVisualEffectMaterialPopover; b.blendingMode = NSVisualEffectBlendingModeWithinWindow; b.state = NSVisualEffectStateActive; b.wantsLayer = YES; b.layer.cornerRadius = 12; b.layer.borderWidth = .5; b.layer.borderColor = [NSColor.grayColor colorWithAlphaComponent:.35].CGColor; b.autoresizingMask = NSViewMinXMargin | NSViewMinYMargin;
+    findField_ = [[NSSearchField alloc] initWithFrame:NSMakeRect(10, 8, 184, 24)]; findField_.placeholderString = @"Find on this page"; findField_.delegate = self; findCount_ = [NSTextField labelWithString:@""]; findCount_.frame = NSMakeRect(200, 11, 68, 17); findCount_.alignment = NSTextAlignmentCenter; findCount_.font = [NSFont monospacedDigitSystemFontOfSize:11 weight:NSFontWeightRegular]; findCount_.textColor = NSColor.secondaryLabelColor; [b addSubview:findField_]; [b addSubview:findCount_];
+    int x = 268; for (NSArray* a in @[@[@"chevron.up", @"Previous match", @"findPrevious:"], @[@"chevron.down", @"Next match", @"findNext:"], @[@"xmark", @"Close", @"hideFind:"]]) { NSButton* k = [NSButton buttonWithImage:[NSImage imageWithSystemSymbolName:a[0] accessibilityDescription:a[1]] target:self action:NSSelectorFromString(a[2])]; k.bordered = NO; k.toolTip = a[1]; k.frame = NSMakeRect(x, 8, 26, 24); [b addSubview:k]; x += 27; }
+    [box addSubview:b];
+  }
+  findBar_.hidden = NO; [self.window makeFirstResponder:findField_]; [findField_ selectText:nil]; if (findField_.stringValue.length) [self findNow:0];
+}
+- (void)findNow:(int)dir { int at = 0; NSString* q = findField_.stringValue; int n = 0; if (auto p = self.page) n = p->find(str(q), dir, at); findCount_.stringValue = !q.length ? @"" : n ? [NSString stringWithFormat:@"%d of %d", at + 1, n] : @"Not found"; }
+- (void)findNext:(id)s { if (!findField_.stringValue.length || findBar_.hidden) [self showFind:s]; else [self findNow:1]; } - (void)findPrevious:(id)s { if (!findField_.stringValue.length || findBar_.hidden) [self showFind:s]; else [self findNow:-1]; }
+- (void)hideFind:(id)s { findBar_.hidden = YES; [self.window makeFirstResponder:self.view]; }
+- (void)controlTextDidChange:(NSNotification*)n { [self findNow:0]; }
+- (BOOL)control:(NSControl*)c textView:(NSTextView*)v doCommandBySelector:(SEL)s { if (s == @selector(cancelOperation:)) { [self hideFind:nil]; return YES; } if (s == @selector(insertNewline:)) { [self findNow:NSEvent.modifierFlags & NSEventModifierFlagShift ? -1 : 1]; return YES; } return NO; }
+- (void)goBack:(id)s { TELL(go(-1)); } - (void)goForward:(id)s { TELL(go(1)); }
+- (void)reload:(id)s { TELL(reload()); } - (void)reloadOrStop:(id)s { if (auto p = self.page) p->isLoading() ? p->stop() : p->reload(); [self syncState]; }
+- (void)setZoom:(CGFloat)z {
+  z = std::clamp(z, 0.5, 3.0); if (z == self.view->zoom) return; self.view->zoom = z; [self.view sync]; if (!testing()) [NSUserDefaults.standardUserDefaults setDouble:z forKey:@"zoom"];
+  note_->text.stringValue = [NSString stringWithFormat:@"%d%%", (int)std::lround(z * 100)]; NSSize b = self.window.contentView.bounds.size; [note_ setFrameOrigin:NSMakePoint((b.width - 76) / 2, b.height - 58)]; note_.alphaValue = 1; int q = ++noteSeq_; __weak FTController* me = self; dispatch_after(dispatch_time(0, 9e8), dispatch_get_main_queue(), ^{ FTController* c = me; if (c && c->noteSeq_ == q) c->note_.animator.alphaValue = 0; });
+} - (CGFloat)zoomStep:(int)d { static const CGFloat Z[] = {.5, .67, .75, .8, .9, 1, 1.1, 1.25, 1.5, 1.75, 2, 2.5, 3}; CGFloat z = self.view->zoom; if (d > 0) { for (CGFloat k : Z) if (k > z + .01) return k; } else for (int i = 12; i >= 0; i--) if (Z[i] < z - .01) return Z[i]; return z; }
+- (void)zoomIn:(id)s { [self setZoom:[self zoomStep:1]]; } - (void)zoomOut:(id)s { [self setZoom:[self zoomStep:-1]]; } - (void)zoomReset:(id)s { [self setZoom:1]; }
+- (void)copyAddress:(id)s { self.view->client->setClipboard(self.view->st.url); } - (void)stop:(id)s { TELL(stop()); [self syncState]; }
+- (void)openInBrowser:(id)s { [NSWorkspace.sharedWorkspace openURL:[NSURL URLWithString:ns(self.view->st.url)]]; }
+- (void)showLog:(id)s { NSString* p = self.view->client->compat.path; if (![NSFileManager.defaultManager fileExistsAtPath:p]) [@"Nothing recorded yet.\n" writeToFile:p atomically:YES encoding:NSUTF8StringEncoding error:nil]; [NSWorkspace.sharedWorkspace activateFileViewerSelectingURLs:@[[NSURL fileURLWithPath:p]]]; }
+- (void)clearData:(id)s {
+  NSAlert* a = [NSAlert new]; a.messageText = @"Sign out and remove Facebook's data from Facet?"; a.informativeText = @"This deletes Facet's cookies, cached files and site storage, including any encrypted-chat keys kept here. Your Facebook account is not changed."; [a addButtonWithTitle:@"Remove Data"].hasDestructiveAction = YES; [a addButtonWithTitle:@"Cancel"]; if ([a runModal] != NSAlertFirstButtonReturn) return;
+  if (auto p = self.page) { p->stop(); p->loadHtml("", "about:blank"); p->forget(); self.view->client->compat.forget(); } [self.noteCallbacks removeAllObjects]; if (NSBundle.mainBundle.bundleIdentifier) [UNUserNotificationCenter.currentNotificationCenter removeAllDeliveredNotifications];
+  dispatch_after(dispatch_time(0, 3e8), dispatch_get_main_queue(), ^{ if (auto p = self.page) { self.view->client->net->clearSession(); p->clearStorage(); } [NSFileManager.defaultManager removeItemAtPath:[supportDir() stringByAppendingPathComponent:@"Profile"] error:nil]; [self open:kHome]; });
+}
+- (BOOL)validateMenuItem:(NSMenuItem*)i {
+  SEL a = i.action; bool shown = self.window.visible || self.window.miniaturized; if (!shown && (a == @selector(goBack:) || a == @selector(goForward:) || a == @selector(reload:) || a == @selector(openInBrowser:) || a == @selector(zoomIn:) || a == @selector(zoomOut:) || a == @selector(zoomReset:) || a == @selector(showFind:))) return NO; if (a == @selector(zoomIn:)) return [self zoomStep:1] != self.view->zoom; if (a == @selector(zoomOut:)) return [self zoomStep:-1] != self.view->zoom;
+  if (i.action == @selector(goBack:)) return self.view->st.back; if (i.action == @selector(goForward:)) return self.view->st.fwd; if (i.action == @selector(stop:)) return self.view->st.loading; if (i.action == @selector(zoomReset:)) return self.view->zoom != 1; if (i.action == @selector(openInBrowser:) || i.action == @selector(copyAddress:)) return sv(self.view->st.url).starts_with("http"); return YES; }
+- (void)userNotificationCenter:(UNUserNotificationCenter*)c didReceiveNotificationResponse:(UNNotificationResponse*)r withCompletionHandler:(void (^)(void))done { dispatch_async(dispatch_get_main_queue(), ^{ [self.window makeKeyAndOrderFront:nil]; [NSApp activate]; void (^b)(void) = self.noteCallbacks[r.notification.request.identifier]; if (b) b(); done(); }); }
+- (void)userNotificationCenter:(UNUserNotificationCenter*)c willPresentNotification:(UNNotification*)n withCompletionHandler:(void (^)(UNNotificationPresentationOptions))done { done(UNNotificationPresentationOptionBanner | UNNotificationPresentationOptionSound); }
+- (void)buildMenu {
+  NSMenu* bar = [NSMenu new]; auto menu = [&](NSString* t) { NSMenuItem* i = [bar addItemWithTitle:t action:nil keyEquivalent:@""]; i.submenu = [[NSMenu alloc] initWithTitle:t]; return i.submenu; };
+  auto add = [&](NSMenu* m, NSString* t, SEL a, NSString* k, NSEventModifierFlags f = NSEventModifierFlagCommand, id target = nil) { NSMenuItem* i = [m addItemWithTitle:t action:a keyEquivalent:k]; i.keyEquivalentModifierMask = f; i.target = target; return i; }; auto line = [](NSMenu* m) { [m addItem:NSMenuItem.separatorItem]; }; const auto C = NSEventModifierFlagCommand, S = NSEventModifierFlagShift, O = NSEventModifierFlagOption, X = NSEventModifierFlagControl;
+  NSMenu* m = menu(@"Facet"); add(m, @"About Facet", @selector(orderFrontStandardAboutPanel:), @""); line(m); add(m, @"Sign Out and Remove Data…", @selector(clearData:), @"", C, self); line(m); add(m, @"Hide Facet", @selector(hide:), @"h"); add(m, @"Hide Others", @selector(hideOtherApplications:), @"h", C | O); add(m, @"Show All", @selector(unhideAllApplications:), @""); line(m); add(m, @"Quit Facet", @selector(terminate:), @"q");
+  m = menu(@"File"); add(m, @"Open Page in Default Browser", @selector(openInBrowser:), @"o", C | S, self); add(m, @"Copy Page Address", @selector(copyAddress:), @"c", C | S, self); line(m); add(m, @"Close Window", @selector(performClose:), @"w");
+  m = menu(@"Edit"); add(m, @"Undo", @selector(undo:), @"z"); add(m, @"Redo", @selector(redo:), @"z", C | S); line(m); add(m, @"Cut", @selector(cut:), @"x"); add(m, @"Copy", @selector(copy:), @"c"); add(m, @"Paste", @selector(paste:), @"v"); add(m, @"Paste and Match Style", @selector(pasteAsPlainText:), @"v", C | O | S); add(m, @"Select All", @selector(selectAll:), @"a"); line(m); add(m, @"Find…", @selector(showFind:), @"f", C, self); add(m, @"Find Next", @selector(findNext:), @"g", C, self); add(m, @"Find Previous", @selector(findPrevious:), @"g", C | S, self);
+  m = menu(@"View"); add(m, @"Reload", @selector(reload:), @"r", C, self); add(m, @"Stop", @selector(stop:), @".", C, self); line(m); add(m, @"Actual Size", @selector(zoomReset:), @"0", C, self); add(m, @"Zoom In", @selector(zoomIn:), @"+", C, self); { NSMenuItem* i = add(m, @"Zoom In", @selector(zoomIn:), @"=", C, self); i.hidden = YES; i.allowsKeyEquivalentWhenHidden = YES; } add(m, @"Zoom Out", @selector(zoomOut:), @"-", C, self); line(m); add(m, @"Enter Full Screen", @selector(toggleFullScreen:), @"f", C | X);
+  m = menu(@"Go"); add(m, @"Back", @selector(goBack:), @"[", C, self); add(m, @"Forward", @selector(goForward:), @"]", C, self); line(m); for (int i = 0; i < 4; i++) add(m, kPlaces[i].title, @selector(goPlace:), [NSString stringWithFormat:@"%d", i + 1], C, self).tag = i;
+  m = menu(@"Window"); add(m, @"Minimize", @selector(performMiniaturize:), @"m"); add(m, @"Zoom", @selector(performZoom:), @""); line(m); add(m, @"Show Facet", @selector(showWindow:), @"0", C | O, self); line(m); add(m, @"Bring All to Front", @selector(arrangeInFront:), @""); NSApp.windowsMenu = m; m = menu(@"Help"); add(m, @"Show Compatibility Log", @selector(showLog:), @"", C, self); NSApp.helpMenu = m; NSApp.mainMenu = bar;
+}
+@end
+int main() { @autoreleasepool { NSApplication* a = NSApplication.sharedApplication; static FTController* c = [FTController new]; a.delegate = c; [a setActivationPolicy:NSApplicationActivationPolicyRegular]; [a run]; } }

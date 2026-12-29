@@ -1,0 +1,29 @@
+<!DOCTYPE html><meta charset=utf-8><title>guard</title><style>body{margin:0;font:14px/20px sans-serif}button{width:120px;height:30px}</style><button id=copy>copy</button><button id=file>file</button><body><script>
+// What one site may not learn from, or do to, another. `?other=` is the address of a second server, which counts as another site.
+window.results = {}; const other = new URLSearchParams(location.search).get('other') || 'http://127.0.0.1:1', S = crypto.subtle;
+const T = (n, f) => Promise.race([Promise.resolve().then(f), new Promise((_, r) => setTimeout(() => r(Error('timeout')), 6000))]).then(v => results[n] = v === true ? 'ok' : 'FAIL ' + JSON.stringify(v), e => results[n] = 'FAIL ' + e);
+const refused = p => p.then(r => 'allowed ' + r.status, e => e.name === 'TypeError' || e.name), say = (o, host = '') => host + '/say?' + new URLSearchParams(o), allow = (o, more = {}) => ({ 'h.Access-Control-Allow-Origin': o, ...more });
+Promise.all([
+  T('same-origin mode stays home', () => refused(fetch(say({ body: 'x' }, other), { mode: 'same-origin' }))),
+  T('no-cors is opaque', async () => { const r = await fetch(say({ body: 'secret' }, other), { mode: 'no-cors' }); return (r.type + r.status + await r.text()) === 'opaque0' || r.type + r.status; }),
+  T('cors needs permission', () => refused(fetch(say({ body: 'x' }, other)))),
+  T('cors with permission', async () => { const r = await fetch(say({ body: 'x', ...allow(location.origin) }, other)); return r.type + await r.text() === 'corsx'; }),
+  T('credentials need their own permission', () => refused(fetch(say({ body: 'x', ...allow(location.origin) }, other), { credentials: 'include' }))),
+  T('credentials with permission', async () => (await fetch(say({ body: 'x', ...allow(location.origin, { 'h.Access-Control-Allow-Credentials': 'true' }) }, other), { credentials: 'include' })).ok),
+  T('a redirect elsewhere needs permission too', () => refused(fetch(say({ code: 302, 'h.Location': say({ body: 'secret' }, other) })))),
+  T('a redirect elsewhere drops what is ours', async () => { const j = await (await fetch(say({ code: 302, 'h.Location': other + '/echo' }), { headers: { 'X-Token': 'secret' } })).json(); return !('x-token' in j) && j.referer === location.origin + '/' && j.origin === location.origin && j['sec-fetch-site'] !== 'same-origin' || j; }),
+  T('no fragment in the referrer', async () => { history.replaceState(null, '', location.search + '#private'); const j = await (await fetch('/echo')).json(); return j.referer.endsWith(location.search) || j.referer; }),
+  T('backslashes are slashes', () => new URL('/\\evil.example/x', location).host === 'evil.example' && new URL('https:\\\\a.example\\b').pathname === '/b' && !new URL('/a?x=\\', location).search.includes('/')),
+  T('names and passwords are not the site', () => new URL('https://good.example:x@evil.example/').origin === 'https://evil.example' && new URL('https://a.example:443/').origin === 'https://a.example'),
+  T('markup does not run scripts', async () => { const d = document.createElement('div'); d.innerHTML = '<script>window.ranA=1<\/script>'; document.body.append(d); document.body.append(d.firstChild.cloneNode(true)); const k = d.cloneNode(true); document.body.append(k); await new Promise(r => setTimeout(r, 80)); return !window.ranA; }),
+  T('fragments made to run do', async () => { document.body.append(document.createRange().createContextualFragment('<script>window.ranB=1<\/script>')); const s = document.createElement('script'); s.textContent = 'window.ranC=1'; document.body.append(s.cloneNode(true)); await new Promise(r => setTimeout(r, 80)); return window.ranB === 1 && window.ranC === 1; }),
+  T('short tags are refused', async () => { const k = await S.generateKey({ name: 'AES-GCM', length: 128 }, true, ['encrypt', 'decrypt']); for (const tagLength of [0, 8, 40, 136]) try { await S.encrypt({ name: 'AES-GCM', iv: new Uint8Array(12), tagLength }, k, new Uint8Array(4)); return 'tag ' + tagLength; } catch (e) {} return true; }),
+  T('media cannot read files', () => new Promise(ok => { const v = document.createElement('video'); v.onerror = () => ok(true); v.onloadedmetadata = () => ok('loaded'); v.src = 'file:///System/Library/Sounds/Ping.aiff'; v.load(); })),
+  T('the clipboard waits for a person', () => navigator.clipboard.writeText('x').then(() => 'copied', e => e.name === 'NotAllowedError')),
+  T('full screen waits for a person', () => document.body.requestFullscreen().then(() => 'entered', e => e.name === 'TypeError')),
+  T('storage keeps what it is given', () => { localStorage.setItem('k', 'v'); localStorage.setItem('k', 'v'); return localStorage.length === 1 && localStorage.getItem('k') === 'v'; }),
+]).then(() => window.done = true);
+const id = i => document.getElementById(i); id('copy').onclick = () => navigator.clipboard.writeText('hi').then(() => window.copied = 'yes', e => window.copied = e.name);
+id('file').onclick = () => { const a = document.createElement('a'); a.download = 'note.txt'; a.href = URL.createObjectURL(new Blob(['hello'])); a.click(); };
+window.onbeforeunload = () => { localStorage.setItem('asked', (+localStorage.getItem('asked') || 0) + 1); return 'unsaved'; };
+</script>

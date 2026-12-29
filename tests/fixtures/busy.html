@@ -1,0 +1,3 @@
+<!doctype html><title>Busy</title><style>body{margin:0;font:16px sans-serif}.c{height:300px;margin:12px;border:1px solid #888;border-radius:12px;background:#eef}.b{position:sticky;top:0;height:50px;background:#fff}</style><div class=b>bar</div><div id=f></div>
+<script>const f=document.getElementById('f');for(let i=0;i<400;i++){const d=document.createElement('div');d.className='c';d.textContent='card '+i;d.style.background=`hsl(${i*37%360} 60% 80%)`;f.append(d)}
+setInterval(()=>{const t=performance.now();while(performance.now()-t<100);},160)</script>

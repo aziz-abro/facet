@@ -1,0 +1,22 @@
+<!DOCTYPE html><title>sites</title><style>
+body{margin:0;background:#fff} body>div{position:absolute} noscript{display:block}
+#m1{left:0;top:0;width:40px;height:40px;background:#f00;mask-image:linear-gradient(to right,#000 50%,transparent 50%)}
+#m2{left:50px;top:0;width:40px;height:40px;background:#00f;-webkit-mask-size:contain;-webkit-mask-repeat:no-repeat;-webkit-mask-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='10'%3E%3Cpath d='M0 0h10v5H0z'/%3E%3C/svg%3E")}
+#c1{left:100px;top:0;width:40px;height:40px;background:rgb(from #ff0000 r g b/50%)}
+#c2{left:150px;top:0;width:40px;height:40px;--w:0, 128, 0;background:RGB(var(--w))}
+#c3{left:200px;top:0;width:40px;height:40px;background:oklch(62.8% .2577 29.23)}
+#s{left:250px;top:0;--k:RGB(var(--w));--w:0, 128, 0} #s svg{fill:var(--k);display:block}
+#g{left:0;top:60px;width:400px;display:grid;grid-template:"head head" 20px "side main" 50px / 100px minmax(0,1fr)}
+#gh{grid-area:head} #gs{grid-area:side} #gm{grid-area:main}
+#n{left:0;top:140px;width:400px;display:grid;grid-template-columns:[full-start] 30px [text-start]1fr[text-end] 70px [full-end]} #nt{grid-column:text} #nf{grid-column:full}
+#h{left:0;top:165px;width:60px;height:50px;display:grid} #hc{display:flex;flex-direction:column;min-height:0;height:100%} #hl{flex:1;min-height:0;overflow-y:auto} #hl p{margin:0;height:300px}
+#f{left:80px;top:165px;width:60px;display:flex;flex-direction:column} #fa{flex:1;height:0;min-height:0} #fa i{display:block;height:20px}
+</style><noscript><b>SCRIPTS OFF</b></noscript>
+<div id=m1></div><div id=m2></div><div id=c1></div><div id=c2></div><div id=c3></div><div id=s><svg width=40 height=40><symbol id=q viewBox="0 0 10 10"><path d="M0 0h10v10H0z"/></symbol><use href="#q"/></svg></div>
+<div id=v style="left:300px;top:0"><video id=vid muted playsinline autoplay width=60 height=40><source src=clip.webm type=video/webm><source src=clip.mp4 type=video/mp4></video></div><div id=u style="left:365px;top:0;--ink:#00f"><svg width=20 height=20 style="display:block"><use href="#z"/></svg><svg id=z viewBox="0 0 10 10" style="display:block" width=0 height=0><path fill="var(--ink,#f00)" d="M0 0h10v10H0z"/></svg></div>
+<div id=g><i id=gm>main</i><i id=gs>side</i><i id=gh>head</i></div><div id=n><i id=nt>a</i><i id=nf>b</i></div>
+<div id=h><div id=hc><div id=hl><p></p></div></div></div><div id=f><div id=fa style="height:auto"><i></i></div><b id=fb>x</b></div>
+<script>window.L=[];const say=s=>L.push(s),box=i=>{const r=document.getElementById(i).getBoundingClientRect();return [r.x,r.y,r.width,r.height].join()};window.doc=document;window.box=box</script>
+<script type=module>import v,{live,bump} from './mod/a.js';bump();say('inline '+v+live+' '+(document.currentScript===null)+' '+import.meta.url.includes('sites'));const m=await import('./mod/b.js');say('dynamic '+m.d)</script>
+<script type=module src=mod/none.js onerror="say('missing')"></script>
+<script nomodule>say('NOMODULE')</script><script>say('classic')</script></html>

@@ -1,0 +1,8 @@
+<!doctype html><meta charset=utf-8><title>module workers</title><body><script>
+window.R = {}; const u = new URL('mod/worker.js', location.href).href, ask = (p, n, k) => { p.onmessage = e => { (R[k] ??= []).push(e.data); }; for (const x of n) p.postMessage(x); };
+const w = new Worker(u, { type: 'module', name: 'one' }); ask(w, [1, 2], 'own'); w.onerror = e => R.ownError = e.message;
+const s = new SharedWorker(u, { type: 'module', name: 'two' }); ask(s.port, [3], 'shared'); const s2 = new SharedWorker(u, { type: 'module', name: 'two' }); ask(s2.port, [4], 'shared2');
+const b = new Worker(URL.createObjectURL(new Blob([`import { twice } from '${new URL('mod/dep.js', location.href).href}'; postMessage(twice(21))`], { type: 'text/javascript' })), { type: 'module' }); ask(b, [], 'blob');
+const bad = new Worker(new URL('mod/none.js', location.href).href, { type: 'module' }); bad.onerror = () => R.bad = 'error'; const thr = new Worker(URL.createObjectURL(new Blob(['import "./nope.js"'])), { type: 'module' }); thr.onerror = () => R.missing = 'error';
+const c = new Worker(URL.createObjectURL(new Blob(['onmessage = e => postMessage([e.data, typeof importScripts])']))); ask(c, [7], 'classic');
+</script>

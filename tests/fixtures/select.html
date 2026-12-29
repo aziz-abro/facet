@@ -1,0 +1,4 @@
+<!DOCTYPE html><meta charset=utf-8><style>body{margin:0;font:16px/20px sans-serif}p{margin:0}textarea{font:16px/20px sans-serif;padding:0;border:0;display:block}input{display:block;width:200px;height:24px}#l{height:100px;width:200px;overflow:auto}#l div{height:400px}</style>
+<p id=a>Hello, world. This is a <b>paragraph</b> with <a href="#x">a link</a> inside</p><p id=b>Second <span style="display:none">HIDDEN</span><span style="user-select:none">NOSEL</span>line<br>after break</p>
+<input id=i value="the quick, brown fox"><textarea id=t rows=3 cols=30></textarea><div id=l><div></div></div><div style="height:2000px"></div>
+<script>const q=i=>document.getElementById(i),E=[];for(const n of ['scroll','scrollend']){document.addEventListener(n,()=>E.push('w'+n));q('l').addEventListener(n,()=>E.push('l'+n))}</script>
