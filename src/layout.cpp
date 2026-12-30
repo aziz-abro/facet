@@ -1,6 +1,7 @@
 #include "layout.h"
 namespace facet {
 static inline bool def(float f) { return !FACET_ISNAN(f); }
+bool radii(const Style& s, Rect r, float q[4], float inset);  // shared with the painter
 static bool isReplaced(Element* e) {
   if (e->ns == NS::SVG) return e->tag == T::svg;
   return e->tag == T::img || e->tag == T::video || e->tag == T::canvas || e->tag == T::iframe || e->tag == T::input || e->tag == T::textarea || e->tag == T::select;
@@ -1030,6 +1031,14 @@ Rect Layout::map(const float m[6], const Rect& r) {
   for (int i = 0; i < 4; i++) { float x = r.x + (i & 1 ? r.w : 0), y = r.y + (i & 2 ? r.h : 0), X = m[0] * x + m[2] * y + m[4], Y = m[1] * x + m[3] * y + m[5]; x0 = std::min(x0, X); y0 = std::min(y0, Y); x1 = std::max(x1, X); y1 = std::max(y1, Y); }
   return {x0, y0, x1 - x0, y1 - y0};
 }
+Rect Layout::circleClip(const Style& s, Rect r) {
+  float x = s.clipArgs[1].orZero(r.w), y = s.clipArgs[2].orZero(r.h);
+  float sides[] = {std::fabs(x), std::fabs(r.w - x), std::fabs(y), std::fabs(r.h - y)};
+  const Length& l = s.clipArgs[0];
+  float radius = l.isAuto() ? *std::min_element(sides, sides + 4) : l.k == Length::None ? *std::max_element(sides, sides + 4) : l.orZero(std::hypot(r.w, r.h) / std::sqrt(2.f));
+  radius = std::max(0.f, radius);
+  return {r.x + x - radius, r.y + y - radius, radius * 2, radius * 2};
+}
 Rect Layout::toScreen(const Box* b, Rect r, bool self) {
   float m[6]; if (self && xform(b, m)) r = map(m, r); if (!b->inXf) return r;
   for (const Box* p = b->pos ? b->pos : b->parent; p; p = p->pos ? p->pos : p->parent) { if (xform(p, m)) r = map(m, r); if (!p->inXf) break; }
@@ -1073,7 +1082,6 @@ void Layout::inked(const Box* b, bool flow, std::vector<Rect>* out, bool& hit, c
   for (const Box* k : b->kids) if (!flow || k->kind == Box::Text || k->pseudo == 3 || !(k->s->positioned() || k->s->stacking() || (!k->s->zAuto && k->flexItem))) inked(k, flow, out, hit, k->outOfFlow() && k->clip != b ? nullptr : mine);
 }
 void Layout::note(const Box* b, uint8_t kind) { Rect v = screenInk(b); pins[(uintptr_t)b->node + b->pseudo] = {toPlane(v, OnPage), v, toPlane(v, OnList), kind, b->plane}; }
-bool radii(const Style& s, Rect r, float q[4], float inset);  // in paint.mm
 // Can the wanted list be drawn on a plane of its own? If not, says why.
 const char* Layout::fitList() {
   Element* e = list.want; Box* b = e ? e->box : nullptr; if (!b) return "none"; const Rect pad = b->padRect(), view{0, 0, vw, vh}; auto roll = [](Overflow o) { return o == Overflow::Auto || o == Overflow::Scroll; };
@@ -1146,8 +1154,8 @@ std::vector<Rect> Layout::clientRects(Node* n) {
   }
   if (b->kind == Box::Inline || b->kind == Box::Text) {
     Box* c = b->parent; while (c && c->kind == Box::Inline) c = c->parent;
-    if (c) for (auto& f : c->frags) if (f.box == b && f.k != Frag::Atomic) r.push_back({c->ax + f.x, c->ay + f.y, f.w, f.h});
-    if (r.empty() && c) r.push_back({c->ax + c->innerX(), c->ay + c->innerY(), 0, 0});
+    if (c) for (auto& f : c->frags) if (f.box == b && f.k != Frag::Atomic) r.push_back(toScreen(c, {c->ax + f.x, c->ay + f.y, f.w, f.h}, true));
+    if (r.empty() && c) r.push_back(toScreen(c, {c->ax + c->innerX(), c->ay + c->innerY(), 0, 0}, true));
     return r;
   }
   Rect q = b->rect();
@@ -1160,12 +1168,30 @@ Rect Layout::boundingRect(Node* n) {
   Rect r = v[0]; for (auto& q : v) { if (q.w <= 0 && q.h <= 0) continue; float R = std::max(r.x + r.w, q.x + q.w), B = std::max(r.y + r.h, q.y + q.h); r.x = std::min(r.x, q.x); r.y = std::min(r.y, q.y); r.w = R - r.x; r.h = B - r.y; }
   return r;
 }
-static bool insideClips(Box* b, Box* stop, float x, float y) { for (Box* c = b->clip; c; c = c->clip) { if (!c->padRect().contains(x, y)) return false; if (c == stop) break; } return true; }
+static bool roundedContains(Box* b, Rect r, float inset, float x, float y) {
+  if (!r.contains(x, y)) return false;
+  float q[4]; if (!radii(*b->s, b->rect(), q, inset)) return true;
+  float xs[] = {r.x + q[0], r.x + r.w - q[1], r.x + r.w - q[2], r.x + q[3]};
+  float ys[] = {r.y + q[0], r.y + q[1], r.y + r.h - q[2], r.y + r.h - q[3]};
+  for (int i = 0; i < 4; i++) {
+    bool cornerX = i == 0 || i == 3 ? x < xs[i] : x > xs[i];
+    bool cornerY = i < 2 ? y < ys[i] : y > ys[i];
+    if (cornerX && cornerY) { float dx = x - xs[i], dy = y - ys[i]; if (dx * dx + dy * dy > q[i] * q[i]) return false; }
+  }
+  return true;
+}
+static bool insideClips(Box* b, Box* stop, float x, float y) {
+  for (Box* c = b->clip; c; c = c->clip) {
+    if (!roundedContains(c, c->padRect(), std::max(c->b[0], c->b[3]), x, y)) return false;
+    if (c == stop) break;
+  }
+  return true;
+}
 bool Layout::hitBox(Box* b, float x, float y, Hit& out, bool self) {
   Style& s = *b->s;
   if (b->kind == Box::Text) return false;
   bool clipHere = s.clips() && b->kind == Box::Block && b != root_;
-  if (!clipHere || b->padRect().contains(x, y)) {
+  if (!clipHere || roundedContains(b, b->padRect(), std::max(b->b[0], b->b[3]), x, y)) {
     for (size_t i = b->kids.size(); i-- > 0;) { Box* k = b->kids[i]; if (k->kind == Box::Text || b->inlineCtx || k->s->positioned() || (k->s->stacking() && k->pseudo != 3)) continue; if (hitBox(k, x, y, out, true)) return true; }
     for (size_t i = b->frags.size(); i-- > 0;) {
       auto& f = b->frags[i]; Rect r{b->ax + f.x, b->ay + f.y, f.w, f.h};
@@ -1175,11 +1201,21 @@ bool Layout::hitBox(Box* b, float x, float y, Hit& out, bool self) {
       if (f.k == Frag::BoxRect && f.box->node) { out.node = f.box->node; out.box = f.box; return true; }
     }
   }
-  if (self && s.visible && s.pointerEvents && b->kind != Box::Inline && b->rect().contains(x, y) && b->node) { out.node = b->node; out.box = b; return true; }
+  if (self && s.visible && s.pointerEvents && b->kind != Box::Inline && roundedContains(b, b->rect(), 0, x, y) && b->node) { out.node = b->node; out.box = b; return true; }
   return false;
 }
 bool Layout::hitCtx(Box* b, float x, float y, Hit& out) {
   if (float m[6]; b != root_ && xform(b, m)) { float d = m[0] * m[3] - m[1] * m[2]; if (std::fabs(d) < 1e-6f) return false; float u = x - m[4], v = y - m[5]; x = (m[3] * u - m[2] * v) / d; y = (m[0] * v - m[1] * u) / d; }
+  if (b != root_ && b->s->clipShape) {
+    const Style& s = *b->s; Rect r = b->rect();
+    if (s.clipShape == 1) {
+      float t = s.clipArgs[0].orZero(r.h), R = s.clipArgs[1].orZero(r.w), B = s.clipArgs[2].orZero(r.h), L = s.clipArgs[3].orZero(r.w);
+      if (!Rect{r.x + L, r.y + t, std::max(0.f, r.w - L - R), std::max(0.f, r.h - t - B)}.contains(x, y)) return false;
+    } else if (s.clipShape == 2) {
+      Rect c = circleClip(s, r); float dx = x - (c.x + c.w / 2), dy = y - (c.y + c.h / 2);
+      if (dx * dx + dy * dy > c.w * c.w / 4) return false;
+    }
+  }
   auto layer = [&](Box* l) { return insideClips(l, b, x, y) && ((l->s->stacking() || (!l->s->zAuto && l->flexItem)) ? hitCtx(l, x, y, out) : hitBox(l, x, y, out, true)); };
   for (size_t i = b->layers.size(); i-- > 0;) if (b->layers[i]->s->z >= 0 && layer(b->layers[i])) return true;
   if (hitBox(b, x, y, out, false)) return true;

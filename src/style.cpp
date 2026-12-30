@@ -515,6 +515,7 @@ static void applyDecl(Style& s, const Style& parent, P p, sv v, const LengthCtx&
   auto anim = [&](auto&& fn) { auto parts = splitTop(v, ','); while (s.anims.size() < parts.size()) s.anims.emplace_back(); for (size_t i = 0; i < s.anims.size(); i++) fn(s.anims[i], parts[i % parts.size()]); };
   auto pt = [&](Paint& d) { if (v == "none") d = {0}; else if (contains(v, "url(")) { d.k = 2; d.url = urlOf(v); } else if (parseColor(v, col)) { d = {1, col}; } };
   auto ovf = [](sv t) { return t == "hidden" ? Overflow::Hidden : t == "clip" ? Overflow::Clip : t == "auto" || t == "overlay" ? Overflow::Auto : t == "scroll" ? Overflow::Scroll : Overflow::Visible; };
+  int is = s.rtl ? 1 : 3, ie = s.rtl ? 3 : 1;
   switch (p) {
     case P::color: KW(color) if (parseColor(v, col)) s.color = col.current ? parent.color : col; break;
     case P::font_size: {
@@ -590,7 +591,7 @@ static void applyDecl(Style& s, const Style& parent, P p, sv v, const LengthCtx&
         {"table-footer-group", Display::TableRowGroup}, {"table-caption", Display::Block}, {"list-item", Display::ListItem}, {"contents", Display::Contents}, {"flow-root", Display::FlowRoot}};
       auto it = m.find(v); if (it != m.end()) s.display = it->second; break;
     }
-    case P::float_: KW(floatK) s.floatK = v == "left" || v == "inline-start" ? 1 : v == "right" || v == "inline-end" ? 2 : 0; break;
+    case P::float_: KW(floatK) s.floatK = v == "left" ? 1 : v == "right" ? 2 : v == "inline-start" ? (s.rtl ? 2 : 1) : v == "inline-end" ? (s.rtl ? 1 : 2) : 0; break;
     case P::position: KW(position) s.position = v == "relative" ? Position::Relative : v == "absolute" ? Position::Absolute : v == "fixed" ? Position::Fixed : contains(v, "sticky") ? Position::Sticky : Position::Static; break;
     case P::overflow: { if (from) { s.ox = from->ox; s.oy = from->oy; break; } auto w = splitSpace(v); s.ox = ovf(w[0]); s.oy = ovf(w.back()); break; }
     case P::overflow_x: KW(ox) s.ox = ovf(v); break;
@@ -604,31 +605,40 @@ static void applyDecl(Style& s, const Style& parent, P p, sv v, const LengthCtx&
     case P::max_height: KW(maxH) len(s.maxH); break;
     case P::aspect_ratio: { KW(aspect) if (contains(v, "auto")) { if (v == "auto") { s.aspect = 0; break; } } auto w = splitTop(v.starts_with("auto") ? trim(v.substr(4)) : v, '/'); float a = num(w[0]), b = w.size() > 1 ? num(w[1], 1) : 1; s.aspect = b > 0 ? a / b : 0; break; }
     case P::margin: if (from) { for (int i = 0; i < 4; i++) s.margin[i] = from->margin[i]; break; } four(setM); break;
-    case P::margin_x: if (from) { s.margin[3] = from->margin[3]; s.margin[1] = from->margin[1]; break; } two(setM, 3, 1); break;
+    case P::margin_x: if (from) { s.margin[is] = from->margin[is]; s.margin[ie] = from->margin[ie]; break; } two(setM, is, ie); break;
     case P::margin_y: if (from) { s.margin[0] = from->margin[0]; s.margin[2] = from->margin[2]; break; } two(setM, 0, 2); break;
     case P::margin_top: KW(margin[0]) setM(0, v); break; case P::margin_right: KW(margin[1]) setM(1, v); break;
     case P::margin_bottom: KW(margin[2]) setM(2, v); break; case P::margin_left: KW(margin[3]) setM(3, v); break;
+    case P::margin_inline_start: KW(margin[is]) setM(is, v); break; case P::margin_inline_end: KW(margin[ie]) setM(ie, v); break;
     case P::padding: if (from) { for (int i = 0; i < 4; i++) s.padding[i] = from->padding[i]; break; } four(setP); break;
-    case P::padding_x: if (from) { s.padding[3] = from->padding[3]; s.padding[1] = from->padding[1]; break; } two(setP, 3, 1); break;
+    case P::padding_x: if (from) { s.padding[is] = from->padding[is]; s.padding[ie] = from->padding[ie]; break; } two(setP, is, ie); break;
     case P::padding_y: if (from) { s.padding[0] = from->padding[0]; s.padding[2] = from->padding[2]; break; } two(setP, 0, 2); break;
     case P::padding_top: KW(padding[0]) setP(0, v); break; case P::padding_right: KW(padding[1]) setP(1, v); break;
     case P::padding_bottom: KW(padding[2]) setP(2, v); break; case P::padding_left: KW(padding[3]) setP(3, v); break;
+    case P::padding_inline_start: KW(padding[is]) setP(is, v); break; case P::padding_inline_end: KW(padding[ie]) setP(ie, v); break;
     case P::inset: if (from) { for (int i = 0; i < 4; i++) s.inset[i] = from->inset[i]; break; } four(setI); break;
-    case P::inset_x: if (from) { s.inset[3] = from->inset[3]; s.inset[1] = from->inset[1]; break; } two(setI, 3, 1); break;
+    case P::inset_x: if (from) { s.inset[is] = from->inset[is]; s.inset[ie] = from->inset[ie]; break; } two(setI, is, ie); break;
     case P::inset_y: if (from) { s.inset[0] = from->inset[0]; s.inset[2] = from->inset[2]; break; } two(setI, 0, 2); break;
     case P::top: KW(inset[0]) setI(0, v); break; case P::right: KW(inset[1]) setI(1, v); break;
     case P::bottom: KW(inset[2]) setI(2, v); break; case P::left: KW(inset[3]) setI(3, v); break;
+    case P::inset_inline_start: KW(inset[is]) setI(is, v); break; case P::inset_inline_end: KW(inset[ie]) setI(ie, v); break;
     case P::border: for (int i = 0; i < 4; i++) border1(i); break;
     case P::border_top: border1(0); break; case P::border_right: border1(1); break; case P::border_bottom: border1(2); break; case P::border_left: border1(3); break;
+    case P::border_inline_start: border1(is); break; case P::border_inline_end: border1(ie); break;
     case P::border_width: if (from) { for (int i = 0; i < 4; i++) s.borderW[i] = from->borderW[i]; break; } four(bw); break;
     case P::border_style: if (from) { for (int i = 0; i < 4; i++) s.borderS[i] = from->borderS[i]; break; } four([&](int i, sv t) { s.borderS[i] = borderStyle(t); }); break;
     case P::border_color: if (from) { for (int i = 0; i < 4; i++) s.borderC[i] = from->borderC[i]; break; } four([&](int i, sv t) { if (parseColor(t, col)) s.borderC[i] = col; }); break;
     case P::border_top_width: case P::border_right_width: case P::border_bottom_width: case P::border_left_width: { int i = (int)p - (int)P::border_top_width; KW(borderW[i]) bw(i, v); break; }
+    case P::border_inline_start_width: KW(borderW[is]) bw(is, v); break; case P::border_inline_end_width: KW(borderW[ie]) bw(ie, v); break;
     case P::border_top_style: case P::border_right_style: case P::border_bottom_style: case P::border_left_style: { int i = (int)p - (int)P::border_top_style; KW(borderS[i]) s.borderS[i] = borderStyle(v); break; }
+    case P::border_inline_start_style: KW(borderS[is]) s.borderS[is] = borderStyle(v); break; case P::border_inline_end_style: KW(borderS[ie]) s.borderS[ie] = borderStyle(v); break;
     case P::border_top_color: case P::border_right_color: case P::border_bottom_color: case P::border_left_color: { int i = (int)p - (int)P::border_top_color; KW(borderC[i]) if (parseColor(v, col)) s.borderC[i] = col; break; }
+    case P::border_inline_start_color: KW(borderC[is]) if (parseColor(v, col)) s.borderC[is] = col; break; case P::border_inline_end_color: KW(borderC[ie]) if (parseColor(v, col)) s.borderC[ie] = col; break;
     case P::border_radius: { if (from) { for (int i = 0; i < 4; i++) s.radius[i] = from->radius[i]; break; } sv keep = v; v = trim(v.substr(0, v.find('/'))); four([&](int i, sv t) { if (parseLength(t, l, c)) s.radius[i] = l; }); v = keep; break; }
     case P::border_top_left_radius: corner(0); break; case P::border_top_right_radius: corner(1); break;
     case P::border_bottom_right_radius: corner(2); break; case P::border_bottom_left_radius: corner(3); break;
+    case P::border_start_start_radius: corner(s.rtl ? 1 : 0); break; case P::border_start_end_radius: corner(s.rtl ? 0 : 1); break;
+    case P::border_end_start_radius: corner(s.rtl ? 2 : 3); break; case P::border_end_end_radius: corner(s.rtl ? 3 : 2); break;
     case P::flex: {
       if (from) { s.grow = from->grow; s.shrink = from->shrink; s.basis = from->basis; s.basisPct = from->basisPct; break; }
       if (v == "none") { s.grow = s.shrink = 0; s.basis = {}; break; }
@@ -736,7 +746,7 @@ static void applyDecl(Style& s, const Style& parent, P p, sv v, const LengthCtx&
       if (contains(v, "url(")) { s.clipPathUrl = urlOf(v); break; }
       sv a = fnArgs(v); a = trim(a.substr(0, a.find("round")));
       if (v.starts_with("inset(")) { s.clipShape = 1; auto w = splitSpace(a); if (w.empty()) { s.clipShape = 0; break; } sv t = w[0], r = w.size() > 1 ? w[1] : t, b = w.size() > 2 ? w[2] : t, lf = w.size() > 3 ? w[3] : r; int i = 0; for (sv x : {t, r, b, lf}) parseLength(x, s.clipArgs[i++], c); }
-      else if (v.starts_with("circle(")) { s.clipShape = 2; s.clipArgs[0] = Length::fixed(0, .5f); s.clipArgs[1] = s.clipArgs[2] = Length::fixed(0, .5f); auto w = splitSpace(a); if (!w.empty() && w[0] != "at") parseLength(w[0], s.clipArgs[0], c); if (size_t at = a.find("at "); at != sv::npos) parsePos(a.substr(at + 3), s.clipArgs[1], s.clipArgs[2], c); }
+      else if (v.starts_with("circle(")) { s.clipShape = 2; s.clipArgs[0] = {}; s.clipArgs[1] = s.clipArgs[2] = Length::fixed(0, .5f); auto w = splitSpace(a); if (!w.empty() && w[0] != "at") { if (w[0] == "farthest-side") s.clipArgs[0].k = Length::None; else if (w[0] != "closest-side") parseLength(w[0], s.clipArgs[0], c); } if (size_t at = a.find("at "); at != sv::npos) parsePos(a.substr(at + 3), s.clipArgs[1], s.clipArgs[2], c); }
       break;
     }
     case P::mask_image: {
@@ -846,8 +856,8 @@ struct Applier {
     auto each = [&](DeclBlock* b, bool imp, bool fontPass) {
       for (auto& d : b->get()) {
         if (d.prop == P::Custom || d.important != imp) continue;
-        bool isFont = d.prop == P::font_size || d.prop == P::font;
-        if (isFont != fontPass && !(d.prop == P::font && !fontPass)) continue;
+        bool isEarly = d.prop == P::font_size || d.prop == P::font || d.prop == P::direction;
+        if (isEarly != fontPass && !(d.prop == P::font && !fontPass)) continue;
         sv v = d.value;
         if (d.hasVar) { buf.clear(); if (!substitute(se, d.value, s, s.vars.get(), buf, 0)) { if (!isInherited(d.prop)) applyDecl(s, parent, d.prop, "initial", c); else applyDecl(s, parent, d.prop, "inherit", c); continue; } v = trim(buf); }
         if (d.prop == P::font && !fontPass) { LengthCtx pc = c; pc.em = parent.fontSize; float keep = s.fontSize; applyDecl(s, parent, P::font, v, pc); s.fontSize = keep; continue; }  // again in cascade order, so it also beats earlier font-weight, line-height and so on
@@ -914,8 +924,11 @@ StyleRef StyleEngine::compute(Element* e, PseudoElt pe, const Style* parent, dou
   if (!parent && pe == PseudoElt::None) cache_->rem = s->fontSize;
   // Fixups
   if (s->ox != s->oy) {
-    auto vis = [](Overflow o) { return o == Overflow::Visible || o == Overflow::Clip; };
-    if (vis(s->ox) != vis(s->oy)) { if (vis(s->ox)) s->ox = Overflow::Auto; else s->oy = Overflow::Auto; }
+    auto unscrollable = [](Overflow o) { return o == Overflow::Visible || o == Overflow::Clip; };
+    if (unscrollable(s->ox) != unscrollable(s->oy)) {
+      auto computed = [](Overflow o) { return o == Overflow::Visible ? Overflow::Auto : o == Overflow::Clip ? Overflow::Hidden : o; };
+      s->ox = computed(s->ox); s->oy = computed(s->oy);
+    }
   }
   if (top) {  // full screen: whatever the page says, it covers the window
     s->position = Position::Fixed; s->floatK = 0; for (int i = 0; i < 4; i++) { s->inset[i] = Length::fixed(0); s->margin[i] = Length::fixed(0); } s->width = s->height = Length::fixed(0, 1); s->minW = s->minH = Length::fixed(0); s->maxW = s->maxH = Length{Length::None}; s->borderBox = true; if (s->fit == Fit::Fill) s->fit = Fit::Contain;
@@ -1183,6 +1196,7 @@ Str computedValue(const Style& s, const Element* e, P p) {
   auto col = [&](Color c) { return colorToCss(c.current ? s.color : c); };
   auto al = [](Align a) { static const char* m[] = {"auto", "normal", "stretch", "flex-start", "flex-end", "center", "baseline", "space-between", "space-around", "space-evenly"}; return Str(m[(int)a]); };
   auto ov = [](Overflow o) { static const char* m[] = {"visible", "hidden", "clip", "auto", "scroll"}; return Str(m[(int)o]); };
+  int is = s.rtl ? 1 : 3, ie = s.rtl ? 3 : 1;
   switch (p) {
     case P::content: { if (!s.hasContent) return e ? "normal" : "none"; if (!s.contentUrl.empty()) return "url(\"" + s.contentUrl + "\")"; Str o = "\""; for (char c : s.contentText) { if (c == '"' || c == '\\') o += '\\'; o += c; } return o + "\""; }
     case P::display: { static const char* m[] = {"none", "block", "inline", "inline-block", "flex", "inline-flex", "grid", "inline-grid", "table", "inline-table", "table-row", "table-cell", "table-row-group", "list-item", "contents", "flow-root"}; return m[(int)s.display]; }
@@ -1200,10 +1214,16 @@ Str computedValue(const Style& s, const Element* e, P p) {
     case P::overflow: return s.ox == s.oy ? ov(s.ox) : ov(s.ox) + " " + ov(s.oy);
     case P::overflow_x: return ov(s.ox); case P::overflow_y: return ov(s.oy);
     case P::margin_top: return len(s.margin[0]); case P::margin_right: return len(s.margin[1]); case P::margin_bottom: return len(s.margin[2]); case P::margin_left: return len(s.margin[3]);
+    case P::margin_inline_start: return len(s.margin[is]); case P::margin_inline_end: return len(s.margin[ie]);
     case P::padding_top: return len(s.padding[0]); case P::padding_right: return len(s.padding[1]); case P::padding_bottom: return len(s.padding[2]); case P::padding_left: return len(s.padding[3]);
+    case P::padding_inline_start: return len(s.padding[is]); case P::padding_inline_end: return len(s.padding[ie]);
     case P::top: return len(s.inset[0]); case P::right: return len(s.inset[1]); case P::bottom: return len(s.inset[2]); case P::left: return len(s.inset[3]);
+    case P::inset_inline_start: return len(s.inset[is]); case P::inset_inline_end: return len(s.inset[ie]);
     case P::border_top_width: return px(s.border(0)); case P::border_right_width: return px(s.border(1)); case P::border_bottom_width: return px(s.border(2)); case P::border_left_width: return px(s.border(3));
-    case P::border_top_color: return col(s.borderC[0]); case P::border_top_left_radius: return len(s.radius[0]);
+    case P::border_inline_start_width: return px(s.border(is)); case P::border_inline_end_width: return px(s.border(ie));
+    case P::border_top_color: return col(s.borderC[0]); case P::border_inline_start_color: return col(s.borderC[is]); case P::border_inline_end_color: return col(s.borderC[ie]);
+    case P::border_top_left_radius: return len(s.radius[0]); case P::border_start_start_radius: return len(s.radius[s.rtl ? 1 : 0]); case P::border_start_end_radius: return len(s.radius[s.rtl ? 0 : 1]);
+    case P::border_end_start_radius: return len(s.radius[s.rtl ? 2 : 3]); case P::border_end_end_radius: return len(s.radius[s.rtl ? 3 : 2]);
     case P::width: return len(s.width); case P::height: return len(s.height);
     case P::min_width: return len(s.minW); case P::min_height: return len(s.minH); case P::max_width: return len(s.maxW); case P::max_height: return len(s.maxH);
     case P::z_index: return s.zAuto ? Str("auto") : std::to_string(s.z);

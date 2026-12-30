@@ -106,8 +106,31 @@ struct Svg {
       if (k->tag == T::g) { addShapes(k, in, cut, t); continue; }
       if (k->tag == T::use) { if (Element* r = ref(k->attrOr(T::href, k->attrOr(T::xlinkHref)))) if (CGPathRef p = shapeOf(r)) { CGPathAddPath(in, &t, p); CGPathRelease(p); } continue; }
       CGPathRef p = shapeOf(k); if (!p) continue;
-      bool black = cut && k->style && k->style->fill.k == 1 && !k->style->fill.c.current && (k->style->fill.c.v >> 8) == 0;
-      if (black) cut->push_back(CGPathCreateCopyByTransformingPath(p, &t)); else CGPathAddPath(in, &t, p);
+      if (!cut) { CGPathAddPath(in, &t, p); CGPathRelease(p); continue; }
+      if (!k->style) { CGPathAddPath(in, &t, p); CGPathRelease(p); continue; }
+      const Style& ks = *k->style;
+      if (ks.display == Display::None || ks.opacity <= 0) { CGPathRelease(p); continue; }
+      if (k->tag != T::line && ks.fill.k != 0 && ks.fillOpacity > 0) {
+        if (ks.fill.k == 2) CGPathAddPath(in, &t, p);
+        else {
+          Color fc = ks.fill.c.current ? ks.color : ks.fill.c;
+          if (fc.a() > 0) {
+            if ((fc.v >> 8) == 0) cut->push_back(CGPathCreateCopyByTransformingPath(p, &t));
+            else CGPathAddPath(in, &t, p);
+          }
+        }
+      }
+      if (ks.stroke.k != 0 && ks.strokeWidth > 0 && ks.strokeOpacity > 0) {
+        Color sc = ks.stroke.k == 1 ? (ks.stroke.c.current ? ks.color : ks.stroke.c) : Color{0xffffffff};
+        if (ks.stroke.k == 2 || sc.a() > 0) {
+          CGPathRef sp = CGPathCreateCopyByStrokingPath(p, nullptr, ks.strokeWidth, (CGLineCap)ks.lineCap, (CGLineJoin)ks.lineJoin, 10);
+          if (sp) {
+            if (ks.stroke.k == 1 && (sc.v >> 8) == 0) cut->push_back(CGPathCreateCopyByTransformingPath(sp, &t));
+            else CGPathAddPath(in, &t, sp);
+            CGPathRelease(sp);
+          }
+        }
+      }
       CGPathRelease(p);
     }
   }
@@ -164,7 +187,11 @@ struct Svg {
     CGContextConcatCTM(c, xform(e));
     CGPathRef p = shapeOf(e);
     CGRect bb = p ? CGPathGetPathBoundingBox(p) : CGRectMake(0, 0, vw, vh);
-    if (t == T::image) bb = CGRectMake(at(e, T::x, vw), at(e, T::y, vh), at(e, T::width, vw, vw), at(e, T::height, vh, vh));
+    if (t == T::image) {
+      float w = s.width.numeric() ? s.width.resolve(vw) : at(e, T::width, vw, vw);
+      float h = s.height.numeric() ? s.height.resolve(vh) : at(e, T::height, vh, vh);
+      bb = CGRectMake(at(e, T::x, vw), at(e, T::y, vh), w, h);
+    }
     Str cp = s.clipPathUrl.empty() ? Str(e->attrOr(T::clip_path)) : s.clipPathUrl;
     if (!cp.empty()) if (Element* m = ref(cp)) clipWith(m, false, bb);
     if (auto* mk = e->attr(T::mask)) if (Element* m = ref(*mk)) clipWith(m, true, bb);

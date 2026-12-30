@@ -1,4 +1,4 @@
-// Known CSS properties. Names map '_' -> '-'. Logical properties are aliased onto physical ones (LTR).
+// Known CSS properties. Names map '_' -> '-'. Inline logical properties resolve dynamically against direction.
 #pragma once
 #include "base.h"
 #define FACET_PROPS(X) \
@@ -26,7 +26,11 @@
   X(grid_template_columns) X(grid_template_rows) X(grid_auto_rows) X(grid_auto_columns) X(grid_template_areas) X(grid_template) X(grid_column) X(grid_row) X(grid_column_start) X(grid_column_end) \
   X(grid_row_start) X(grid_row_end) X(grid_area) X(animation) X(animation_name) X(animation_duration) X(animation_delay) X(animation_iteration_count) \
   X(animation_fill_mode) X(animation_direction) X(animation_timing_function) X(animation_play_state) X(will_change) X(isolation) X(stop_color) X(stop_opacity) \
-  X(transition) X(transition_property) X(transition_duration) X(transition_delay) X(transition_timing_function) X(scrollbar_width) X(appearance) X(all)
+  X(transition) X(transition_property) X(transition_duration) X(transition_delay) X(transition_timing_function) X(scrollbar_width) X(appearance) X(all) \
+  X(margin_inline_start) X(margin_inline_end) X(padding_inline_start) X(padding_inline_end) X(inset_inline_start) X(inset_inline_end) \
+  X(border_inline_start) X(border_inline_end) X(border_inline_start_width) X(border_inline_end_width) \
+  X(border_inline_start_style) X(border_inline_end_style) X(border_inline_start_color) X(border_inline_end_color) \
+  X(border_start_start_radius) X(border_start_end_radius) X(border_end_start_radius) X(border_end_end_radius)
 namespace facet {
 enum class P : uint16_t { None, Custom,
 #define X(n) n,

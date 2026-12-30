@@ -3,6 +3,12 @@
 #include "image.h"
 #include "layout.h"
 namespace facet {
+// The same URL can be loaded with different CORS and credential settings.
+inline std::pair<bool, bool> imageRequestMode(const Element* e) {
+  static const Atom crossOrigin = intern("crossorigin");
+  const Str* v = e && e->tag == T::img ? e->attr(crossOrigin) : nullptr;
+  return {v != nullptr, v && ieq(*v, "use-credentials")};
+}
 struct PaintHost {
   virtual ~PaintHost() = default;
   virtual CGImageRef elementImage(Element* e, bool& flipped) { return nullptr; }  // canvas; not retained

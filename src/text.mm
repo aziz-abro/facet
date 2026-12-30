@@ -5,6 +5,21 @@ namespace facet {
 std::function<void(const Str&)> onWebFontNeeded;
 static std::unordered_map<Str, std::vector<std::unique_ptr<WebFace>>>& webFaces() { static auto* m = new std::unordered_map<Str, std::vector<std::unique_ptr<WebFace>>>; return *m; }
 static std::unordered_map<uint64_t, std::unique_ptr<Font>>& fontCache() { static auto* m = new std::unordered_map<uint64_t, std::unique_ptr<Font>>; return *m; }
+static std::vector<std::unique_ptr<Font>>& retiredFonts() { static auto* v = new std::vector<std::unique_ptr<Font>>; return *v; }
+struct WordKey { const Font* f; float ls; Str t; bool operator==(const WordKey&) const = default; };
+struct WordHash { size_t operator()(const WordKey& k) const { return std::hash<Str>()(k.t) ^ ((size_t)k.f >> 4) * 0x9E3779B97F4A7C15ull ^ std::hash<float>()(k.ls); } };
+using WordCache = std::unordered_map<WordKey, ShapedRef, WordHash>;
+static WordCache& words() { static auto* c = new WordCache; return *c; }
+static WordCache& olderWords() { static auto* c = new WordCache; return *c; }
+Font::~Font() { if (ct) CFRelease(ct); }
+void clearDocumentFonts() {
+  // Shaped runs retain their CTFonts. Clear pointer-based keys before freeing
+  // Font objects so an address reused by the next document cannot hit a stale word.
+  words().clear(); olderWords().clear();
+  fontCache().clear(); retiredFonts().clear();
+  for (auto& [name, faces] : webFaces()) for (auto& f : faces) if (f->descs) CFRelease(f->descs);
+  webFaces().clear();
+}
 void addWebFace(WebFace f) {
   auto& l = webFaces()[f.family];
   for (auto& x : l) if (x->url == f.url && x->w0 == f.w0 && x->italic == f.italic) return;
@@ -12,13 +27,22 @@ void addWebFace(WebFace f) {
 }
 bool webFaceLoaded(const Str& url, CFDataRef data) {
   CFArrayRef d = data ? CTFontManagerCreateFontDescriptorsFromData(data) : nullptr; bool ok = d && CFArrayGetCount(d) > 0;
-  for (auto& [n, l] : webFaces()) for (auto& f : l) if (f->url == url && f->state < 2) { f->state = ok ? 2 : 3; if (ok) f->descs = (CFArrayRef)CFRetain(d); }
+  std::unordered_set<Str> changed;
+  for (auto& [n, l] : webFaces()) for (auto& f : l) if (f->url == url && f->state < 2) { f->state = ok ? 2 : 3; if (ok) { if (f->descs) CFRelease(f->descs); f->descs = (CFArrayRef)CFRetain(d); changed.insert(n); } }
   if (d) CFRelease(d);
   if (!ok) return false;
-  // Old Font pointers stay valid: boxes and the word cache still refer to them until the next layout.
-  static auto* retired = new std::vector<std::unique_ptr<Font>>;
-  for (auto& [k, f] : fontCache()) retired->push_back(std::move(f));
-  fontCache().clear();
+  // Keep previously returned pointers valid through the document's lifetime.
+  // Only retire entries whose family lists include a newly loaded face.
+  auto& cache = fontCache();
+  for (auto it = cache.begin(); it != cache.end();) {
+    bool affected = false;
+    for (sv name : splitTop(atomStr((Atom)(it->first >> 32)), ',')) {
+      if (name.size() > 1 && (name[0] == '"' || name[0] == '\'')) name = name.substr(1, name.size() - 2);
+      if (changed.count(toLower(name))) { affected = true; break; }
+    }
+    if (affected) { retiredFonts().push_back(std::move(it->second)); it = cache.erase(it); }
+    else ++it;
+  }
   return true;
 }
 static WebFace* pickFace(const Str& family, int weight, bool italic) {
@@ -81,14 +105,15 @@ const Font* fontFor(const Style& s) {
   auto& cache = fontCache();
   float size = std::max(s.fontSize, 0.01f);
   uint64_t key = (uint64_t)s.family << 32 | (uint64_t)(uint32_t)std::lround(size * 16) << 12 | (s.fontWeight & 1023) << 1 | s.italic;
-  auto& f = cache[key];
-  if (!f) {
-    CTFontRef ct = makeFont(atomStr(s.family), size, s.fontWeight, s.italic);
-    UniChar sp = ' '; CGGlyph g; CGSize adv{};
-    CTFontGetGlyphsForCharacters(ct, &sp, &g, 1); CTFontGetAdvancesForGlyphs(ct, kCTFontOrientationHorizontal, &g, &adv, 1);
-    f.reset(new Font{ct, (float)std::round(CTFontGetAscent(ct)), (float)std::round(CTFontGetDescent(ct)), (float)CTFontGetXHeight(ct), (float)adv.width, size});
-  }
-  return f.get();
+  if (auto it = cache.find(key); it != cache.end()) return it->second.get();
+  // makeFont can start a download that completes synchronously and invalidates
+  // the cache. Do not retain a reference or iterator into the map across it.
+  CTFontRef ct = makeFont(atomStr(s.family), size, s.fontWeight, s.italic);
+  UniChar sp = ' '; CGGlyph g = 0; CGSize adv{};
+  if (CTFontGetGlyphsForCharacters(ct, &sp, &g, 1)) CTFontGetAdvancesForGlyphs(ct, kCTFontOrientationHorizontal, &g, &adv, 1);
+  auto f = std::unique_ptr<Font>(new Font{ct, (float)std::round(CTFontGetAscent(ct)), (float)std::round(CTFontGetDescent(ct)), (float)CTFontGetXHeight(ct), (float)adv.width, size});
+  auto [it, inserted] = cache.try_emplace(key, std::move(f));
+  return it->second.get();
 }
 Shaped::~Shaped() { for (auto& r : runs) CFRelease(r.font); }
 
@@ -104,11 +129,9 @@ static CTLineRef makeLine(const Font* f, sv text, float ls) CF_RETURNS_RETAINED 
   return l;
 }
 ShapedRef shape(const Font* f, sv text, float ls) {
-  struct K { const Font* f; float ls; Str t; bool operator==(const K&) const = default; };
-  struct H { size_t operator()(const K& k) const { return std::hash<Str>()(k.t) ^ ((size_t)k.f >> 4) * 0x9E3779B97F4A7C15ull ^ (size_t)(k.ls * 64); } };
-  static std::unordered_map<K, ShapedRef, H> cache, older;  // words not met again before the next swap are dropped; live fragments keep theirs
+  auto& cache = words(); auto& older = olderWords();  // live fragments retain their shaped runs
   if (cache.size() > 6000) { older = std::move(cache); cache.clear(); }
-  K key{f, ls, Str(text)};
+  WordKey key{f, ls, Str(text)};
   if (auto it = cache.find(key); it != cache.end()) return it->second;
   if (auto it = older.find(key); it != older.end()) { ShapedRef r = it->second; older.erase(it); cache.emplace(std::move(key), r); return r; }
   auto r = std::make_shared<Shaped>();

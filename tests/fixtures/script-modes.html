@@ -1,0 +1,26 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Script loading</title>
+<body>
+<script>
+const other = new URLSearchParams(location.search).get('other');
+window.executed = 0;
+function load(src, mode) {
+  return new Promise(resolve => {
+    const s = document.createElement('script');
+    if (mode) s.crossOrigin = mode;
+    s.onload = () => resolve(true);
+    s.onerror = () => resolve(false);
+    s.src = src;
+    document.head.appendChild(s);
+  });
+}
+(async () => {
+  // The same script can have several independent consumers, even in one task.
+  const url = other + '/say?wait=0.15&type=text/javascript&body=window.executed%2B%2B';
+  const a = await Promise.all([load(url), load(url), load(url, 'anonymous')]);
+  const allow = url + '&h.Access-Control-Allow-Origin=*';
+  const b = await Promise.all([load(allow, 'anonymous'), load(allow, 'use-credentials')]);
+  window.outcome = [...a, ...b, window.executed].join(',');
+})();
+</script>

@@ -20,7 +20,8 @@ class H(http.server.BaseHTTPRequestHandler):
             import zlib
             n = int(u.path[5:].split(".")[0]); row = b"\0" + bytes([(n * 37) % 256, (n * 91) % 256, (n * 53) % 256]) * 64
             ch = lambda t, d: struct.pack(">I", len(d)) + t + d + struct.pack(">I", zlib.crc32(t + d))
-            return self.reply(200, b"\x89PNG\r\n\x1a\n" + ch(b"IHDR", struct.pack(">IIBBBBB", 64, 64, 8, 2, 0, 0, 0)) + ch(b"IDAT", zlib.compress(row * 64)) + ch(b"IEND", b""), "image/png")
+            extra = [("Access-Control-Allow-Origin", q["acao"][0])] if "acao" in q else []
+            return self.reply(200, b"\x89PNG\r\n\x1a\n" + ch(b"IHDR", struct.pack(">IIBBBBB", 64, 64, 8, 2, 0, 0, 0)) + ch(b"IDAT", zlib.compress(row * 64)) + ch(b"IEND", b""), "image/png", extra)
         if u.path == "/stream":
             self.send_response(200); self.send_header("Content-Type", "application/json"); self.send_header("Transfer-Encoding", "chunked"); self.end_headers()
             for i in range(3): d = b"part%d\n" % i; self.wfile.write(b"%x\r\n%s\r\n" % (len(d), d)); self.wfile.flush(); time.sleep(0.05)
@@ -36,7 +37,20 @@ class H(http.server.BaseHTTPRequestHandler):
             a, _, b = r[6:].partition("-"); a = int(a or 0); b = min(int(b) if b else len(d) - 1, len(d) - 1)
             return self.reply(206, d[a:b + 1], t, [("Content-Range", f"bytes {a}-{b}/{len(d)}"), ("Accept-Ranges", "bytes")])
         self.reply(200, d, t, [("Accept-Ranges", "bytes")])
-    def do_OPTIONS(self): self.reply(204, b"", "text/plain", [("Access-Control-Allow-Origin", self.headers.get("Origin", "*")), ("Access-Control-Allow-Headers", "*"), ("Access-Control-Allow-Methods", "*")])
+    def do_OPTIONS(self):
+        u = urllib.parse.urlparse(self.path); q = urllib.parse.parse_qs(u.query)
+        if u.path == "/say" and ("pcode" in q or any(k.startswith("p.") for k in q)):
+            return self.reply(int(q.get("pcode", ["204"])[0]), b"", "text/plain", [(k[2:], v[0]) for k, v in q.items() if k.startswith("p.")])
+        self.reply(204, b"", "text/plain", [("Access-Control-Allow-Origin", self.headers.get("Origin", "*")), ("Access-Control-Allow-Headers", "*"), ("Access-Control-Allow-Methods", "*")])
+    def do_PUT(self):
+        n = int(self.headers.get("Content-Length", 0))
+        if n: self.rfile.read(n)
+        u = urllib.parse.urlparse(self.path); q = urllib.parse.parse_qs(u.query)
+        if u.path == "/say":
+            return self.reply(int(q.get("code", ["200"])[0]), q.get("body", [""])[0].encode(), q.get("type", ["text/plain"])[0], [(k[2:], v[0]) for k, v in q.items() if k.startswith("h.")])
+        if u.path == "/echo":
+            return self.reply(200, json.dumps({k.lower(): v for k, v in self.headers.items()}).encode(), "application/json", [("Access-Control-Allow-Origin", self.headers.get("Origin", "*")), ("Access-Control-Allow-Headers", "*")])
+        self.reply(404, b"not found", "text/plain")
     def do_POST(self):
         b = self.rfile.read(int(self.headers.get("Content-Length", 0))); self.reply(200, json.dumps({"len": len(b), "type": self.headers.get("Content-Type", ""), "body": b[:4000].decode("latin1")}).encode(), "application/json")
     def ws_open(self):

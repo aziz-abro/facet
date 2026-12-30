@@ -38,8 +38,8 @@ Read from 900 of the 1,197 script bundles (43 MB, 15,157 modules) that Facebook'
 Automated tests never sign in. Stages 3-7 are tested on fixtures and public pages, and confirmed by people using their own account.
 Facet keeps a local compatibility log for that (missing APIs and script errors; no page content, cookies or messages).
 
-## Status (30 December 2026)
-Checked with `tests/run.sh --live`: all 52 pass. Memory-checked (AddressSanitizer) runs of the offline checks found no memory errors.
+## Earlier status (30 December 2026)
+The original run of `tests/run.sh --live` passed 52 checks. The earlier AddressSanitizer run of the offline suite reported no memory errors. See the [browser review](REVIEW.md) for changes and checks since that run.
 
 | Area | State |
 | --- | --- |
@@ -68,7 +68,7 @@ A review of the whole app gave 128 findings, large and small. What changed, by a
 - Repainting: only what changed is drawn, tracked in page coordinates so that scrolling keeps what is already drawn. Restyling compares values, so an equal style repaints nothing. Soft shadows are stretched from small cached pictures.
 - Sturdiness (`sturdy` check): fields and buttons inside labels, scripts that remove what is being parsed, handlers that remove their own video, very deep nesting, huge blurs, grid lines and variables, dialogs open while a page loads.
 - `churn` check: random changes to a page, after which every element is compared with a restyle from nothing and every frame with a full repaint. It found and now guards `:has()` updates, blurred boxes, and shadows on inline items.
-- Not done: cookies do not store SameSite; the app is not sandboxed.
+- The later [browser review](REVIEW.md) added SameSite cookie handling and tests.
 
 ## Smooth scrolling (2026-12-30)
 Measured on a real signed-in feed, 9,600 px in 8 seconds on a 60 Hz display:
@@ -95,11 +95,29 @@ Measured on a real signed-in feed, 9,600 px in 8 seconds on a 60 Hz display:
 ## What blocked encrypted chats (2026-12-30)
 Module workers were missing; Facebook's storage library replaces the global `Promise`, which broke Facet's own helpers; and AES-KW, streaming WebAssembly and compression streams were missing. Covered by `workers-modules`, `promises` and `codecs`.
 
+## Hardening and compatibility wave (2026-12-30)
+- SVG `<mask>` alpha and black-stroke cutouts fixed (`CGPathCreateCopyByStrokingPath`), and SVG `<image>` prefers CSS `width`/`height` over attributes (fixes story-ring avatars on Facebook).
+- Removed hard-linked private JavaScriptCore C SPIs: wrapper weak refs now use public `JSManagedValue`, and `JSGlobalContextSetUnhandledRejectionCallback` / `JSSynchronousGarbageCollectForDebugging` are looked up at runtime via `dlsym` with safe fallbacks.
+- WebCrypto `CryptoKey` raw key bytes moved out of enumerable `_k` into a closure-scoped `WeakMap` across `prelude.js` and `platform.js` (including `structuredClone` and IndexedDB serialization, with read compatibility for legacy stored keys).
+- Standard 128-bit-tag AES-GCM with >=12-byte nonces now uses Apple `CryptoKit` via `src/crypto.swift`; the software path remains only for rare non-128-bit tags and short IVs.
+- Added CORS preflight (`OPTIONS`) checks with redirect refusal and preflight cache in `fetch`, plus `Canvas::originClean` taint tracking and `<img crossorigin>` handling.
+- Enabled macOS App Sandbox on `Facet.app` (`app/entitlements.plist`); `build/facet-shell` keeps a separate JIT-only entitlements file (`app/entitlements-shell.plist`). Test harnesses use container-safe `@temp` profile/snapshot paths.
+- Inline CSS logical properties (`margin-inline-*`, `padding-inline-*`, `inset-inline-*`, `border-inline-*`, `border-*-radius`, `float: inline-start/end`) now resolve dynamically against `direction: rtl`.
+
+## Wave 2: security, concurrency, MSE and benchmarking (2026-12-30)
+- **Encrypted IndexedDB key storage**: persisted `CryptoKey` material is wrapped with AES-GCM via `sealKey`/`openKey` in `src/platform.mm` using a 256-bit key stored in the macOS Data Protection Keychain (`FKW1`) for real profiles, with automatic fallback to a `0600` file `keystore.key` (`FKF1`) for ad-hoc signed builds and `FACET_PROFILE` test runs. Legacy unencrypted keys remain readable. Covered by `keystore-wrap`.
+- **Visible `<iframe>` fallback**: blocked `<iframe>` elements now render an inline placeholder card with host name and click-to-open in the default browser, plus a dismissible top banner in `Facet.app` highlighting security-check/captcha URLs. Covered by `iframe-check`.
+- **Multi-threaded Web Workers**: each Worker and SharedWorker now runs on its own `WorkerThread` (`src/loop.h`, `src/loop.mm`) with a dedicated `CFRunLoop`. Atom interning (`src/base.cpp`), `Net` callbacks (`src/net.mm`), `gPages`/`gKind` (`src/js.mm`), and `ports`/`gFamily`/`gWorkers`/`gLocks`/`Idb` (`src/platform.mm`) are thread-safe. Verified by `worker.parallel` (main-page timers keep firing during a 250 ms worker spin) and a ThreadSanitizer run of `web.html`, `store.html`, and `modworker.html` with 0 warnings.
+- **Basic fragmented-MP4 MSE**: `src/mse.h` and `src/mse.mm` implement an ISO-BMFF fMP4 parser (H.264 `avc1`/`avc3` + AAC `mp4a`) driving `AVSampleBufferRenderSynchronizer`, `AVSampleBufferDisplayLayer.sampleBufferRenderer` (`AVSampleBufferVideoRenderer`), and `AVSampleBufferAudioRenderer`. Supports `MediaSource`, `SourceBuffer`, `SourceBufferList`, `URL.createObjectURL`, `HTMLMediaElement.srcObject`, chunked `appendBuffer`, `remove()`, `abort()`, `buffered`, seeking, and `endOfStream()`. Rejects WebM/VP8/VP9/AV1/Opus/HEVC. Covered by `mse` (`tests/fixtures/mse.html`) and verified alongside live `https://www.facebook.com/facebook/videos` (`live-video`).
+- **Head-to-head `WKWebView` benchmark**: `tests/bench-webkit.mm` and `tests/bench.sh` compare `Facet.app` against a minimal AppKit `WKWebView` across Mockbook feed, `busy.html`, and `chat.html?busy`, attributing child `com.apple.WebKit.*` helper processes. Results and caveats are recorded in [BENCHMARK.md](BENCHMARK.md).
+- **Investigation — `"Action bar is null on Comet"`**: traced to Facebook's own live bundle `ProfileCometHeaderPrimaryActionBar_actor.graphql`, which logs `FBLogger("profile_comet_action_bar").mustfix("Action bar is null on Comet")` when the signed-out Relay payload has null or empty `primaryActions`. Not a Facet engine defect.
+- **Formatter configs**: added `.clang-format` and `.prettierrc` at the repo root matching existing conventions. Neither `clang-format` nor `prettier` is installed in this environment, so existing files were not reformatted.
+
 ## Known limits
-- Frames (`<iframe>`) load nothing, so security checks and captchas shown in a frame will not appear.
-- No WebRTC calls, WebGL, Media Source streaming (progressive video is used), or X25519 through WebCrypto.
-- Workers have their own heap but share the engine's thread.
+- Cross-origin `<iframe>`s do not render inline; they show a fallback placeholder card and banner that open the URL in the default browser (so security checks and captchas can be completed externally).
+- No WebRTC calls, WebGL, or X25519 through WebCrypto.
+- MSE currently covers fragmented MP4 (H.264 + AAC) only — no EME/DRM, WebM/VP8/VP9/AV1, Opus, HEVC, or HLS playlist parsing.
 - No `@container`, backdrop blur or conic gradients; text does not wrap round floats in following blocks.
-- VoiceOver gets the page text only, not its structure.
+- VoiceOver can reach visible page text and common controls. The [Mac accessibility bridge](DESIGN.md) still lacks full document navigation and complete ARIA support.
 - Found in the survey: no floats beside block content (Zulip's header), shadow DOM, import maps, or `window.someId` shortcuts. A few leftover pixels (5 to 40) were seen in single frames on Bluesky, Zulip and Lexical.
-- Ordinary Bluesky videos do not play: the site needs Media Source streaming. Its GIF clips play.
+- Cookie site matching groups known domains and treats other hosts separately. Facet has no full public suffix list.

@@ -1,0 +1,35 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Scroll motion</title>
+<style>
+body { margin: 0; height: 2600px }
+#outer { position: absolute; top: 700px; left: 20px; width: 200px; height: 200px; overflow: auto }
+#inner { margin-top: 300px; width: 150px; height: 100px; overflow: auto }
+#target { height: 20px; background: blue }
+</style>
+<div id="outer"><div id="inner"><div style="height:300px"></div><div id="target"></div><div style="height:400px"></div></div><div style="height:400px"></div></div>
+<script>
+window.result = 'running';
+const wait = ms => new Promise(r => setTimeout(r, ms));
+(async () => {
+  scrollTo({top: 1000, behavior: 'smooth'});
+  await wait(60);
+  const moving = scrollY > 0 && scrollY < 1000;
+  scrollTo({top: 20, behavior: 'instant'});
+  await wait(450);
+  const interrupted = scrollY === 20;
+  scrollTo({top: 1000, behavior: 'smooth'});
+  await wait(60);
+  scrollTo({top: 500, behavior: 'smooth'});
+  await wait(500);
+  const retargeted = scrollY === 500;
+  scrollTo(0, 0);
+  const target = document.getElementById('target');
+  target.scrollIntoView({block: 'start', behavior: 'smooth'});
+  await wait(650);
+  const rect = target.getBoundingClientRect();
+  const nested = Math.abs(rect.top) < 3;
+  window.result = moving && interrupted && retargeted && nested ? 'scroll motion: ok' :
+    'FAIL ' + JSON.stringify({moving, interrupted, retargeted, nested, top:rect.top, y:scrollY});
+})().catch(e => window.result = 'FAIL ' + e);
+</script>

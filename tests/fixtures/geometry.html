@@ -1,0 +1,35 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Geometry and clipping</title>
+<style>
+body { margin: 0; font: 16px sans-serif; }
+#circle, #percent, #inset { position: absolute; top: 20px; width: 100px; height: 60px; background: blue; }
+#circle { left: 20px; clip-path: circle(); }
+#percent { left: 150px; clip-path: circle(50%); }
+#inset { left: 280px; clip-path: inset(10px 20px); }
+#scaled { position: absolute; top: 130px; left: 20px; transform-origin: top left; transform: scale(2); }
+#overflow { position: absolute; top: 250px; overflow-x: clip; overflow-y: scroll; }
+#round { position: absolute; left: 400px; top: 20px; width: 80px; height: 60px; border-radius: 30px; overflow: hidden; }
+#round div { width: 100%; height: 100%; background: red; }
+</style>
+<div id="circle"></div><div id="percent"></div><div id="inset"></div>
+<div id="scaled"><span id="inline">Inline geometry</span></div>
+<div id="overflow"></div>
+<div id="round"><div id="roundChild"></div></div>
+<script>
+const el = id => document.getElementById(id);
+const at = (x,y) => document.elementFromPoint(x,y)?.id;
+window.testGeometry = () => {
+  const scaled = el('inline').getBoundingClientRect();
+  el('scaled').style.transform = 'none';
+  const plain = el('inline').getBoundingClientRect();
+  const transformed = Math.abs(scaled.width - 2 * plain.width) < 1 && Math.abs(scaled.height - 2 * plain.height) < 1;
+  const clips = at(70,50) === 'circle' && at(25,25) !== 'circle' &&
+    at(240,50) === 'percent' && at(244,50) !== 'percent' &&
+    at(310,40) === 'inset' && at(285,40) !== 'inset' &&
+    at(440,50) === 'roundChild' && !['round', 'roundChild'].includes(at(401,21));
+  const s = getComputedStyle(el('overflow'));
+  return transformed && clips && s.overflowX === 'hidden' && s.overflowY === 'scroll' ? 'geometry: ok' :
+    'FAIL ' + JSON.stringify({transformed, clips, x:s.overflowX, y:s.overflowY, scaled:scaled.width, plain:plain.width});
+};
+</script>

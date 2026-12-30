@@ -1,0 +1,59 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Image request modes</title>
+<body>
+<script>
+// The second local server is a separate origin. All variants use the same URL.
+const other = new URLSearchParams(location.search).get('other');
+window.results = {};
+const load = (url, mode) => new Promise(resolve => {
+  const img = new Image();
+  if (mode !== undefined) img.crossOrigin = mode;
+  img.onload = () => resolve(img);
+  img.onerror = () => resolve(null);
+  img.src = url;
+  document.body.append(img);
+});
+const clean = img => {
+  const canvas = document.createElement('canvas');
+  const ctx = canvas.getContext('2d');
+  ctx.drawImage(img, 0, 0);
+  try { ctx.getImageData(0, 0, 1, 1); return true; }
+  catch (e) { if (e.name === 'SecurityError') return false; throw e; }
+};
+const test = async (name, fn) => {
+  try { results[name] = await fn() === true ? 'ok' : 'FAIL'; }
+  catch (e) { results[name] = 'FAIL ' + e; }
+};
+(async () => {
+  const url = other + '/img/711.png?acao=' + encodeURIComponent(location.origin);
+  await test('parallel variants', async () => {
+    const [plain, anonymous] = await Promise.all([load(url), load(url, 'anonymous')]);
+    return plain && anonymous && plain.naturalWidth === 64 && anonymous.naturalWidth === 64 &&
+      !clean(plain) && clean(anonymous);
+  });
+  await test('credentials isolated', async () => {
+    const [anonymous, credentialed] = await Promise.all([load(url, 'anonymous'), load(url, 'use-credentials')]);
+    return anonymous && !credentialed && clean(anonymous);
+  });
+  await test('failed CORS does not poison normal image', async () => {
+    const denied = other + '/img/712.png';
+    const [anonymous, plain] = await Promise.all([load(denied, 'anonymous'), load(denied)]);
+    return !anonymous && plain && !clean(plain);
+  });
+  await test('source changes cancel old events', () => new Promise(resolve => {
+    const img = new Image();
+    let count = 0;
+    img.onload = () => {
+      count++;
+      setTimeout(() => resolve(count === 1 && img.naturalWidth === 64 && clean(img)), 120);
+    };
+    img.onerror = () => resolve(false);
+    img.src = other + '/img/713.png';
+    img.crossOrigin = 'anonymous';
+    img.src = url;
+    document.body.append(img);
+  }));
+  window.done = true;
+})();
+</script>

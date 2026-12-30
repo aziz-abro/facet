@@ -1,0 +1,105 @@
+<!doctype html>
+<meta charset=utf-8>
+<title>MSE fMP4</title>
+<video id=v muted playsinline width=320 height=240></video>
+<pre id=out>running</pre>
+<script>
+const out = document.getElementById('out');
+const v = document.getElementById('v');
+const fail = m => { out.textContent = 'FAIL: ' + m; };
+const appendSlice = (sb, bytes) => new Promise((ok, no) => {
+  sb.addEventListener('updateend', ok, { once: true });
+  sb.addEventListener('error', () => no('sb error'), { once: true });
+  sb.appendBuffer(bytes);
+});
+const waitMs = ms => new Promise(r => setTimeout(r, ms));
+(async () => {
+  try {
+    // 1. isTypeSupported checks
+    const mustYes = [
+      'video/mp4',
+      'audio/mp4',
+      'video/mp4; codecs="avc1.42E01E"',
+      'video/mp4; codecs="avc1.64001F, mp4a.40.2"',
+      'audio/mp4; codecs="mp4a.40.2"',
+    ];
+    const mustNo = [
+      'video/webm',
+      'video/webm; codecs="vp9"',
+      'video/webm; codecs="vp8, opus"',
+      'video/mp4; codecs="av01.0.05M.08"',
+      'video/mp4; codecs="hev1.1.6.L93.B0"',
+      'video/mp4; codecs="hvc1.1.6.L93.B0"',
+      'audio/webm; codecs="opus"',
+      'video/ogg; codecs="theora"',
+    ];
+    for (const t of mustYes) if (!MediaSource.isTypeSupported(t)) return fail('expected supported: ' + t);
+    for (const t of mustNo) if (MediaSource.isTypeSupported(t)) return fail('expected rejected: ' + t);
+
+    // 2. Fetch fixtures
+    const [vb, ab] = await Promise.all([
+      fetch('/clip-v.mp4').then(r => r.arrayBuffer()),
+      fetch('/clip-a.mp4').then(r => r.arrayBuffer()),
+    ]);
+    if (vb.byteLength < 1000 || ab.byteLength < 1000) return fail('fixtures too small');
+
+    // 3. Attach MediaSource via URL.createObjectURL
+    const ms = new MediaSource();
+    const url = URL.createObjectURL(ms);
+    const opened = new Promise(r => ms.addEventListener('sourceopen', r, { once: true }));
+    v.src = url;
+    await opened;
+    if (ms.readyState !== 'open') return fail('readyState ' + ms.readyState);
+
+    // 4. Add dual SourceBuffers and append in chunked slices
+    const vsb = ms.addSourceBuffer('video/mp4; codecs="avc1.42E01E"');
+    const asb = ms.addSourceBuffer('audio/mp4; codecs="mp4a.40.2"');
+    if (ms.sourceBuffers.length !== 2) return fail('sourceBuffers.length ' + ms.sourceBuffers.length);
+
+    const v8 = new Uint8Array(vb);
+    const a8 = new Uint8Array(ab);
+    const vStep = Math.ceil(v8.length / 4);
+    for (let i = 0; i < v8.length; i += vStep) {
+      await appendSlice(vsb, v8.subarray(i, Math.min(v8.length, i + vStep)));
+    }
+    const aStep = Math.ceil(a8.length / 3);
+    for (let i = 0; i < a8.length; i += aStep) {
+      await appendSlice(asb, a8.subarray(i, Math.min(a8.length, i + aStep)));
+    }
+
+    if (vsb.buffered.length === 0) return fail('vsb.buffered empty');
+    if (asb.buffered.length === 0) return fail('asb.buffered empty');
+    if (v.buffered.length === 0) return fail('v.buffered empty');
+
+    const vEndBefore = vsb.buffered.end(vsb.buffered.length - 1);
+    if (!(vEndBefore > 1.0)) return fail('vEndBefore ' + vEndBefore);
+
+    ms.endOfStream();
+    if (ms.readyState !== 'ended') return fail('readyState after endOfStream ' + ms.readyState);
+
+    // 5. Play, verify videoWidth & playback progress
+    await v.play();
+    const t0 = Date.now();
+    while (Date.now() - t0 < 2500 && (v.videoWidth === 0 || v.currentTime < 0.3)) await waitMs(50);
+    if (!(v.videoWidth > 0)) return fail('videoWidth ' + v.videoWidth);
+    if (!(v.currentTime > 0.3)) return fail('currentTime ' + v.currentTime);
+
+    // 6. Seek to 0.5
+    v.currentTime = 0.5;
+    await waitMs(80);
+    if (v.currentTime < 0.35 || v.currentTime > 1.5) return fail('seek currentTime ' + v.currentTime);
+
+    // 7. SourceBuffer.remove(0, 0.5)
+    v.pause();
+    await new Promise(ok => { vsb.addEventListener('updateend', ok, { once: true }); vsb.remove(0, 0.5); });
+    if (vsb.buffered.length === 0 || vsb.buffered.start(0) < 0.4) {
+      return fail('remove failed: ' + (vsb.buffered.length ? vsb.buffered.start(0) : 'empty'));
+    }
+
+    URL.revokeObjectURL(url);
+    out.textContent = `all ok (${v.videoWidth}x${v.videoHeight}, end=${vEndBefore.toFixed(2)}, bufStart=${vsb.buffered.start(0).toFixed(2)})`;
+  } catch (e) {
+    fail(e && e.message ? e.message : String(e));
+  }
+})();
+</script>

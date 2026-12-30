@@ -22,6 +22,28 @@ Promise.all([
   T('the clipboard waits for a person', () => navigator.clipboard.writeText('x').then(() => 'copied', e => e.name === 'NotAllowedError')),
   T('full screen waits for a person', () => document.body.requestFullscreen().then(() => 'entered', e => e.name === 'TypeError')),
   T('storage keeps what it is given', () => { localStorage.setItem('k', 'v'); localStorage.setItem('k', 'v'); return localStorage.length === 1 && localStorage.getItem('k') === 'v'; }),
+  T('preflight refused', () => refused(fetch(say({ pcode: 403, body: 'x', ...allow(location.origin) }, other), { method: 'PUT' }))),
+  T('preflight missing header', () => refused(fetch(say({ pcode: 204, 'p.Access-Control-Allow-Origin': location.origin, 'p.Access-Control-Allow-Methods': 'PUT', body: 'x', ...allow(location.origin) }, other), { method: 'PUT', headers: { 'X-Custom': '1' } }))),
+  T('preflight redirect refused', () => refused(fetch(say({ pcode: 302, 'p.Location': other + '/echo', body: 'x', ...allow(location.origin) }, other), { method: 'PUT' }))),
+  T('preflight allowed', async () => { const r = await fetch(say({ pcode: 204, 'p.Access-Control-Allow-Origin': location.origin, 'p.Access-Control-Allow-Methods': 'PUT', 'p.Access-Control-Allow-Headers': 'x-custom', body: 'putok', ...allow(location.origin) }, other), { method: 'PUT', headers: { 'X-Custom': '1' } }); return (await r.text()) === 'putok'; }),
+  T('preflight wildcard denied with credentials', () => refused(fetch(say({ pcode: 204, 'p.Access-Control-Allow-Origin': location.origin, 'p.Access-Control-Allow-Credentials': 'true', 'p.Access-Control-Allow-Methods': '*', 'p.Access-Control-Allow-Headers': '*', body: 'x', ...allow(location.origin, { 'h.Access-Control-Allow-Credentials': 'true' }) }, other), { method: 'PUT', credentials: 'include', headers: { 'X-Custom': '1' } }))),
+  T('preflight explicit allowed with credentials', async () => { const r = await fetch(say({ pcode: 204, 'p.Access-Control-Allow-Origin': location.origin, 'p.Access-Control-Allow-Credentials': 'true', 'p.Access-Control-Allow-Methods': 'PUT', 'p.Access-Control-Allow-Headers': 'X-Custom', body: 'credok', ...allow(location.origin, { 'h.Access-Control-Allow-Credentials': 'true' }) }, other), { method: 'PUT', credentials: 'include', headers: { 'X-Custom': '1' } }); return (await r.text()) === 'credok'; }),
+  T('canvas tainting', async () => {
+    const load = (src, co) => new Promise((ok, no) => { const i = new Image(); if (co) i.crossOrigin = co; i.onload = () => ok(i); i.onerror = () => no(new Error('img ' + src)); i.src = src; });
+    const taintThrows = fn => { try { fn(); return false; } catch (e) { return e.name === 'SecurityError'; } };
+    const mk = img => { const c = document.createElement('canvas'); c.width = 4; c.height = 4; c.getContext('2d').drawImage(img, 0, 0); return c; };
+    const same = mk(await load('/img/1.png'));
+    if (same.getContext('2d').getImageData(0, 0, 1, 1).data.length !== 4) return 'same getImageData';
+    if (!same.toDataURL().startsWith('data:image/png;base64,')) return 'same toDataURL';
+    const x = mk(await load(other + '/img/2.png'));
+    const x2 = mk(x);
+    if (!taintThrows(() => x.getContext('2d').getImageData(0, 0, 1, 1))) return 'x getImageData';
+    if (!taintThrows(() => x.toDataURL())) return 'x toDataURL';
+    if (!taintThrows(() => x.toBlob(() => {}))) return 'x toBlob';
+    if (!taintThrows(() => x2.getContext('2d').getImageData(0, 0, 1, 1))) return 'x2 getImageData';
+    const clean = mk(await load(other + '/img/3.png?acao=' + encodeURIComponent(location.origin), 'anonymous'));
+    return clean.getContext('2d').getImageData(0, 0, 1, 1).data.length === 4 && clean.toDataURL().startsWith('data:image/png;base64,');
+  }),
 ]).then(() => window.done = true);
 const id = i => document.getElementById(i); id('copy').onclick = () => navigator.clipboard.writeText('hi').then(() => window.copied = 'yes', e => window.copied = e.name);
 id('file').onclick = () => { const a = document.createElement('a'); a.download = 'note.txt'; a.href = URL.createObjectURL(new Blob(['hello'])); a.click(); };

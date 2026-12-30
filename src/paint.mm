@@ -1,5 +1,6 @@
 #include <map>
 #include "paint.h"
+#include "net.h"
 #import <Accelerate/Accelerate.h>
 namespace facet {
 static CGRect cg(Rect r) { return CGRectMake(r.x, r.y, r.w, r.h); }
@@ -198,6 +199,90 @@ void Painter::replaced(Box* b) {
   Rect in = controlInner(b); if (in.empty()) return;
   if (e->ns == NS::SVG) { CGContextSaveGState(c_); if (s.clips()) CGContextClipToRect(c_, cg(b->padRect())); paintSvg(c_, e, in, scale_, &img_, [&](sv u) { return host_.resolveUrl(u); }); CGContextRestoreGState(c_); return; }
   if (e->tag == T::input || e->tag == T::textarea || e->tag == T::select) { control(b, in); return; }
+  if (e->tag == T::iframe) {
+    Str u = e->hasAttr(T::src) ? host_.resolveUrl(e->attrOr(T::src)) : "";
+    bool hasDoc = e->hasAttr(intern("srcdoc"));
+    bool web = sv(u).starts_with("http://") || sv(u).starts_with("https://");
+    if ((!web && !hasDoc && (u.empty() || u == "about:blank")) || in.w < 40 || in.h < 24) return;
+    bool darkBg = false;
+    if (doc_ && doc_->body() && doc_->body()->style && doc_->body()->style->bg.a() > 200) {
+      Color bc = doc_->body()->style->bg;
+      darkBg = (bc.r() * 0.3 + bc.g() * 0.59 + bc.b() * 0.11) < 128;
+    } else if (doc_ && doc_->root() && doc_->root()->style && doc_->root()->style->bg.a() > 200) {
+      Color rc = doc_->root()->style->bg;
+      darkBg = (rc.r() * 0.3 + rc.g() * 0.59 + rc.b() * 0.11) < 128;
+    }
+    CGContextSaveGState(c_);
+    float rad = std::min({14.f, in.w * 0.2f, in.h * 0.2f});
+    float rr[4] = {rad, rad, rad, rad};
+    CGPathRef card = roundedPath(in, rr);
+    CGContextAddPath(c_, card);
+    CGContextClip(c_);
+    static CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+    CGFloat gcols[8] = {
+      darkBg ? 0.16 : 0.965, darkBg ? 0.175 : 0.976, darkBg ? 0.20 : 0.996, darkBg ? 0.94 : 0.96,
+      darkBg ? 0.12 : 0.918, darkBg ? 0.13 : 0.938, darkBg ? 0.155 : 0.973, darkBg ? 0.94 : 0.96
+    };
+    CGFloat glocs[2] = {0.0, 1.0};
+    CGGradientRef grad = CGGradientCreateWithColorComponents(cs, gcols, glocs, 2);
+    CGContextDrawLinearGradient(c_, grad, CGPointMake(in.x, in.y), CGPointMake(in.x, in.y + in.h), 0);
+    CGGradientRelease(grad);
+    CGPathRelease(card);
+    // Crisp top-lit specular border.
+    Rect innerBorder = {in.x + 0.5f, in.y + 0.5f, std::max(0.f, in.w - 1.f), std::max(0.f, in.h - 1.f)};
+    CGPathRef bp = roundedPath(innerBorder, rr);
+    CGContextAddPath(c_, bp);
+    CGContextSetLineWidth(c_, 1);
+    if (darkBg) CGContextSetRGBStrokeColor(c_, 1, 1, 1, 0.16);
+    else CGContextSetRGBStrokeColor(c_, 0.12, 0.24, 0.45, 0.14);
+    CGContextStrokePath(c_);
+    CGPathRelease(bp);
+    // Subtle top edge highlight line.
+    if (in.w > 48) {
+      CGContextSetRGBStrokeColor(c_, 1, 1, 1, darkBg ? 0.14 : 0.85);
+      CGContextSetLineWidth(c_, 1);
+      CGContextMoveToPoint(c_, in.x + rad, in.y + 1.5f);
+      CGContextAddLineToPoint(c_, in.x + in.w - rad, in.y + 1.5f);
+      CGContextStrokePath(c_);
+    }
+    auto drawCentered = [&](sv txt, float sz, int weight, Color col, float yOff) {
+      Style ts; ts.fontSize = sz; ts.fontWeight = weight; ts.family = intern("-apple-system,sans-serif");
+      const Font* f = fontFor(ts); auto w = shape(f, txt, 0);
+      fill(col, ts); glyphs(*w, in.x + std::max(8.f, (in.w - w->width) / 2), in.y + in.h / 2 + yOff);
+      return w->width;
+    };
+    Color titleCol = darkBg ? Color{0xf2f4f8ff} : Color{0x1c1e21ff};
+    Color subCol = darkBg ? Color{0xa8b0bdff} : Color{0x5c6470ff};
+    bool showPill = web && in.h >= 96 && in.w >= 190;
+    drawCentered("Embedded frame not supported in Facet", 13, 600, titleCol, showPill ? -18 : (web ? -10 : -2));
+    Str sub = web ? hostOf(u) : "Inline frame";
+    if (!sub.empty()) drawCentered(sub, 12, 400, subCol, showPill ? 0 : (web ? 8 : 14));
+    if (showPill) {
+      sv pillTxt = "Open in Default Browser ↗";
+      Style ps; ps.fontSize = 11.5f; ps.fontWeight = 600; ps.family = intern("-apple-system,sans-serif");
+      const Font* pf = fontFor(ps); auto pw = shape(pf, pillTxt, 0);
+      float pillW = std::min(in.w - 24.f, pw->width + 24.f), pillH = 26.f;
+      Rect pr{in.x + (in.w - pillW) / 2, in.y + in.h / 2 + 12.f, pillW, pillH};
+      float prr[4] = {13, 13, 13, 13};
+      CGPathRef pp = roundedPath(pr, prr);
+      CGContextAddPath(c_, pp);
+      if (darkBg) CGContextSetRGBFillColor(c_, 0x38 / 255., 0x97 / 255., 0xF0 / 255., 0.22);
+      else CGContextSetRGBFillColor(c_, 0x18 / 255., 0x77 / 255., 0xF2 / 255., 0.12);
+      CGContextFillPath(c_);
+      CGContextAddPath(c_, pp);
+      if (darkBg) CGContextSetRGBStrokeColor(c_, 0x62 / 255., 0xB0 / 255., 0xFF / 255., 0.40);
+      else CGContextSetRGBStrokeColor(c_, 0x18 / 255., 0x77 / 255., 0xF2 / 255., 0.28);
+      CGContextSetLineWidth(c_, 1);
+      CGContextStrokePath(c_);
+      CGPathRelease(pp);
+      fill(darkBg ? Color{0x6fb8ffff} : Color{0x0b63e5ff}, ps);
+      glyphs(*pw, pr.x + std::max(8.f, (pr.w - pw->width) / 2), pr.y + 17.f);
+    } else if (web && in.h >= 84) {
+      drawCentered("Click to open in default browser", 11, 500, darkBg ? Color{0x6fb8ffff} : Color{0x0866ffff}, 26);
+    }
+    CGContextRestoreGState(c_);
+    return;
+  }
   float iw = 0, ih = 0; CGImageRef bmp = nullptr; bool flip = false;
   if (e->tag == T::video && host_.paintVideo(e, in)) {  // the movie is a layer behind the page: cut a hole to it
     CGContextSaveGState(c_); float q[4]; if (radii(s, b->rect(), q, std::max(b->b[0], b->b[3]))) { CGPathRef p = roundedPath(b->padRect(), q); CGContextAddPath(c_, p); CGPathRelease(p); CGContextClip(c_); }
@@ -208,7 +293,8 @@ void Painter::replaced(Box* b) {
   if (e->tag == T::img || (e->tag == T::video && !bmp)) {
     Str src = e->tag == T::img ? imageSource(e) : Str(e->attrOr(T::poster));
     if (src.empty()) return;
-    auto im = img_.get(host_.resolveUrl(src)); if (im->state != Image::Ready) return;
+    auto [cors, creds] = imageRequestMode(e);
+    auto im = img_.get(host_.resolveUrl(src), cors, creds); if (im->state != Image::Ready) return;
     iw = im->w; ih = im->h;
     float k = s.fit == Fit::Cover ? std::max(in.w / iw, in.h / ih) : 1; bmp = img_.bitmap(*im, (int)std::ceil((s.fit == Fit::Cover ? std::max(iw, ih) * k : std::max(in.w, in.h)) * scale_));
   } else if (e->tag == T::canvas) { bmp = host_.elementImage(e, flip); if (bmp) { iw = CGImageGetWidth(bmp); ih = CGImageGetHeight(bmp); } }
@@ -310,7 +396,15 @@ void Painter::ctx(Box* b) {
     if (std::fabs(m.a * m.d - m.b * m.c) < 1e-6) { CGContextRestoreGState(c_); return; }
     CGContextConcatCTM(c_, m); CGRect d = CGRectApplyAffineTransform(cg(dmg_), CGAffineTransformInvert(m)); dmg_ = {(float)d.origin.x, (float)d.origin.y, (float)d.size.width, (float)d.size.height};
   }
-  if (clipP) { Rect r = b->rect(); if (s.clipShape == 1) { float t = s.clipArgs[0].orZero(r.h), R = s.clipArgs[1].orZero(r.w), B = s.clipArgs[2].orZero(r.h), L = s.clipArgs[3].orZero(r.w); CGContextClipToRect(c_, CGRectMake(r.x + L, r.y + t, std::max(0.f, r.w - L - R), std::max(0.f, r.h - t - B))); } else { float q = s.clipArgs[0].orZero(hypotf(r.w, r.h) / 1.41421f), x = r.x + s.clipArgs[1].orZero(r.w), y = r.y + s.clipArgs[2].orZero(r.h); CGContextAddEllipseInRect(c_, CGRectMake(x - q, y - q, 2 * q, 2 * q)); CGContextClip(c_); } }
+  if (clipP) {
+    Rect r = b->rect();
+    if (s.clipShape == 1) {
+      float t = s.clipArgs[0].orZero(r.h), R = s.clipArgs[1].orZero(r.w), B = s.clipArgs[2].orZero(r.h), L = s.clipArgs[3].orZero(r.w);
+      CGContextClipToRect(c_, CGRectMake(r.x + L, r.y + t, std::max(0.f, r.w - L - R), std::max(0.f, r.h - t - B)));
+    } else {
+      CGContextAddEllipseInRect(c_, cg(Layout::circleClip(s, r))); CGContextClip(c_);
+    }
+  }
   if (grp) CGContextSetAlpha(c_, s.opacity);
   if (grp || mask) { Rect t = dmg_; CGContextBeginTransparencyLayerWithRect(c_, cg(t), nullptr); }
   auto body = [&] {

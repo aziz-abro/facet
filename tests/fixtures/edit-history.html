@@ -1,0 +1,22 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Editing history</title>
+<style>
+  body { margin: 10px; font: 16px Arial }
+  input, textarea { display: block; margin: 8px 0; width: 300px; box-sizing: border-box }
+</style>
+<input id="field" maxlength="3">
+<textarea id="other"></textarea>
+<script>
+  const field = document.getElementById('field');
+  const other = document.getElementById('other');
+  window.cancelUndo = false;
+  window.events = [];
+  document.addEventListener('beforeinput', e => {
+    events.push(e.inputType);
+    if (cancelUndo && e.inputType === 'historyUndo') {
+      cancelUndo = false;
+      e.preventDefault();
+    }
+  });
+</script>

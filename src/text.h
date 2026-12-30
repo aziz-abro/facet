@@ -5,7 +5,10 @@
 #include <CoreText/CoreText.h>
 namespace facet {
 struct Style;
-struct Font { CTFontRef ct; float ascent, descent, xHeight, space, size; };
+struct Font {
+  CTFontRef ct; float ascent, descent, xHeight, space, size;
+  ~Font();
+};
 const Font* fontFor(const Style& s);
 struct Shaped {
   struct Run { CTFontRef font; std::vector<CGGlyph> g; std::vector<CGPoint> p; };
@@ -23,6 +26,9 @@ struct WebFace { Str family, url; int w0 = 400, w1 = 400; bool italic = false, f
 void addWebFace(WebFace f);
 int webFaceState(const Str& family, int weight, bool italic);  // starts the download; -1 when the page declares no such family
 bool webFaceLoaded(const Str& url, CFDataRef data);   // null data = failed; true if text must be laid out again
+// Call after the document's layout and canvas objects have been destroyed.
+// Font pointers returned by fontFor remain valid until this call.
+void clearDocumentFonts();
 extern std::function<void(const Str& url)> onWebFontNeeded;
 int strongDirection(sv text);  // 1 rtl, 0 ltr, -1 none
 }  // namespace facet

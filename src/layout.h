@@ -77,6 +77,7 @@ class Layout {
   void refreshStyles();                   // after a restyle that did not need layout
   static bool xform(const Box* b, float m[6]);  // scale, rotation, skew and matrices, about the origin; false when there are none
   static Rect map(const float m[6], const Rect& r);
+  static Rect circleClip(const Style& s, Rect r);  // circle bounds in the box's coordinates
   static float reach(const Style& s);    // how far shadows and outlines go past the box
   static Rect screenInk(const Box* b);    // where the box shows on screen
   static Rect toScreen(const Box* b, Rect r, bool self = false);

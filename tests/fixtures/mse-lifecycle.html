@@ -1,0 +1,50 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>MSE lifecycle</title>
+<video id="v" muted playsinline></video>
+<pre id="out">running</pre>
+<script>
+const out = document.getElementById('out'), video = document.getElementById('v');
+const check = (v, msg) => { if (!v) throw Error(msg); };
+const expectError = (fn, name) => { try { fn(); } catch (e) { check(e.name === name, 'expected ' + name + ', got ' + e.name); return; } throw Error('missing ' + name); };
+const done = sb => new Promise((resolve, reject) => {
+  sb.addEventListener('updateend', resolve, { once: true });
+  sb.addEventListener('error', () => reject(Error('append error')), { once: true });
+});
+(async () => {
+  try {
+    const bytes = await fetch('/clip-v.mp4').then(r => r.arrayBuffer());
+    const ms = new MediaSource();
+    const opened = new Promise(r => ms.addEventListener('sourceopen', r, { once: true }));
+    video.srcObject = ms;
+    await opened;
+    const old = ms.addSourceBuffer('video/mp4; codecs="avc1.42E01E"');
+    const events = [];
+    for (const type of ['updatestart', 'update', 'abort', 'updateend']) old.addEventListener(type, () => events.push(type));
+    const aborted = new Promise(r => old.addEventListener('updateend', r, { once: true }));
+    old.appendBuffer(bytes);
+    old.abort();
+    await aborted;
+    check(events.join(',') === 'abort,updateend', 'aborted events ' + events);
+    check(old.buffered.length === 0, 'aborted append ran');
+    old.appendWindowStart = 0.1;
+    old.abort();
+    check(old.appendWindowStart === 0 && old.appendWindowEnd === Infinity, 'abort window');
+    expectError(() => { old.appendWindowEnd = 0; }, 'TypeError');
+    ms.removeSourceBuffer(old);
+    const next = ms.addSourceBuffer('video/mp4; codecs="avc1.42E01E"');
+    expectError(() => old.appendBuffer(bytes), 'InvalidStateError');
+    expectError(() => old.buffered, 'InvalidStateError');
+    const appended = done(next);
+    next.appendBuffer(bytes);
+    await appended;
+    check(next.buffered.length > 0, 'new buffer not populated');
+    const reentrant = ms.addSourceBuffer('audio/mp4; codecs="mp4a.40.2"');
+    check(video.buffered.length === 0, 'empty active buffer should limit media ranges');
+    ms.removeSourceBuffer(reentrant);
+    video.srcObject = null;
+    check(ms.readyState === 'closed' && ms.sourceBuffers.length === 0, 'detach lists');
+    out.textContent = 'lifecycle ok';
+  } catch (e) { out.textContent = 'FAIL ' + e.message; }
+})();
+</script>

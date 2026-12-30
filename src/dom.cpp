@@ -7,9 +7,13 @@ void derefStyle(Style* s) { if (--s->refs == 0) delete s; }
 
 Node::~Node() {
   for (Node* c = first; c;) { Node* n = c->next; c->parent = c->prev = c->next = nullptr; c->deref(); c = n; }
-  if (doc && doc != this && doc->obs) doc->obs->destroyed(this);
+  if (!isElement() && doc && doc != this && doc->obs) doc->obs->destroyed(this);
 }
-Element::~Element() { if (content) content->deref(); }
+Element::~Element() {
+  // Page::destroyed consults Element state, which must still be alive.
+  if (doc && doc->obs) doc->obs->destroyed(this);
+  if (content) content->deref();
+}
 Document::~Document() {
   obs = nullptr;
   for (Node* c = first; c;) { Node* n = c->next; c->parent = c->prev = c->next = nullptr; c->deref(); c = n; }
@@ -54,11 +58,11 @@ static void disconnect(Node* root) {
         auto it = d->ids.find(e->id);
         if (it != d->ids.end()) { std::erase(it->second, e); if (it->second.empty()) d->ids.erase(it); }
       }
-      if (d->focused == e) d->focused = nullptr;
       e->hovered = e->active = false;
       e->style = e->before = e->after = e->placeholder = StyleRef();
     }
     if (d->obs) d->obs->disconnected(n);
+    if (d->focused == n) d->focused = nullptr;
   }
 }
 

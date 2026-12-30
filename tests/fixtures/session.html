@@ -1,0 +1,26 @@
+<!doctype html>
+<title>Profile test</title>
+<script>
+  // Loaded twice by the Mac app test. Keep a database open across the reset.
+  const req = indexedDB.open('session-check', 1);
+  let fresh = false;
+  req.onupgradeneeded = () => {
+    fresh = true;
+    req.result.createObjectStore('entries');
+  };
+  req.onsuccess = () => {
+    window.clean = fresh && !localStorage.getItem('saved') && !sessionStorage.getItem('saved')
+      && !document.cookie && history.length === 1;
+  };
+  function save() {
+    localStorage.setItem('saved', 'local');
+    sessionStorage.setItem('saved', 'session');
+    document.cookie = 'session=active';
+    history.pushState(null, '', '?old');
+    window.previousDocument = true;
+    Notification.requestPermission().then(p => window.permission = p);
+    return window.clean && localStorage.getItem('saved') === 'local'
+      && sessionStorage.getItem('saved') === 'session'
+      && document.cookie === 'session=active' && history.length === 2;
+  }
+</script>

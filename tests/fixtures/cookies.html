@@ -1,0 +1,24 @@
+<!doctype html><meta charset=utf-8><title>Cookie contexts</title><body><script>
+const other = location.hostname === 'localhost' ? '127.0.0.1' : 'localhost';
+const otherOrigin = location.protocol + '//' + other + ':' + location.port;
+const stage = new URLSearchParams(location.search).get('stage');
+(async () => {
+  if (stage === 'other') {
+    const reply = await (await fetch(otherOrigin + '/cookie/echo', {credentials: 'include'})).json();
+    location.href = otherOrigin + '/cookie/nav?cross=' + encodeURIComponent(reply.cookie);
+    return;
+  }
+  await fetch('/cookie/set');
+  document.cookie = 'script=visible; Path=/; SameSite=Lax';
+  document.cookie = 'httpOnly=changed; Path=/; SameSite=Strict';
+  const same = await (await fetch('/cookie/echo', {credentials: 'include'})).json();
+  window.results = {
+    same: same.cookie.includes('strict=one') && same.cookie.includes('httpOnly=secret'),
+    hidden: !document.cookie.includes('httpOnly'),
+    invalid: !same.cookie.includes('invalid=') && !same.cookie.includes('wrong='),
+    script: same.cookie.includes('script=visible'),
+    omit: !(await (await fetch('/cookie/echo', {credentials: 'omit'})).json()).cookie,
+  };
+  window.done = true;
+})().catch(e => { window.results = {error: String(e)}; window.done = true; });
+</script>

@@ -1,5 +1,7 @@
 // Facet script bindings: the small native surface (`N`) that prelude.js builds the web platform on.
 #include "page.h"
+#include "media.h"
+#include "mse.h"
 #include <zlib.h>
 #include <CommonCrypto/CommonSymmetricKeywrap.h>
 #include <array>
@@ -7,8 +9,8 @@
 #import <AppKit/AppKit.h>
 #include <CommonCrypto/CommonCrypto.h>
 #include <CommonCrypto/CommonKeyDerivation.h>
+#include <dlfcn.h>
 #include <mutex>
-extern "C" { typedef struct OpaqueJSWeak* JSWeakRef; JSWeakRef JSWeakCreate(JSContextGroupRef, JSObjectRef); void JSWeakRelease(JSContextGroupRef, JSWeakRef); JSObjectRef JSWeakGetObject(JSWeakRef); void JSGlobalContextSetUnhandledRejectionCallback(JSGlobalContextRef, JSObjectRef, JSValueRef*); }
 namespace facet {
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wc23-extensions"
@@ -17,25 +19,60 @@ static const unsigned char kScripts[] = {
 };
 static Str builtin() { Str o(1 << 20, 0); o.resize(compression_decode_buffer((uint8_t*)o.data(), o.size(), kScripts, sizeof kScripts, nullptr, COMPRESSION_LZFSE)); return o; }  // prelude.js and platform.js
 #pragma clang diagnostic pop
-static std::mutex gDeadMx; static std::vector<WrapRec*> gDead; static JSClassRef gNodeClass; static std::unordered_map<Str, JSClassRef> gKind; static std::unordered_map<JSContextRef, Page*> gPages;
-static Page* PG(JSContextRef c) { static JSContextRef lc; static Page* lp; JSContextRef g = JSContextGetGlobalContext(c); if (g == lc && gPages.count(g) && gPages[g] == lp) return lp; lc = g; return lp = gPages[g]; }
+static std::mutex gDeadMx; static std::vector<WrapRec*> gDead;
+static std::mutex gClassMx; static JSClassRef gNodeClass; static std::unordered_map<Str, JSClassRef> gKind;
+static std::mutex gPagesMx; static std::unordered_map<JSContextRef, Page*> gPages;
+static thread_local JSContextRef tLc; static thread_local Page* tLp;
+static Page* PG(JSContextRef c) {
+  JSContextRef g = JSContextGetGlobalContext(c);
+  if (g == tLc && tLp) return tLp;
+  std::lock_guard lk(gPagesMx);
+  auto it = gPages.find(g);
+  tLc = g; return tLp = (it == gPages.end() ? nullptr : it->second);
+}
+void uninstallBindings(JSGlobalContextRef c) {
+  if (tLc == c) { tLc = nullptr; tLp = nullptr; }
+  std::lock_guard lk(gPagesMx);
+  gPages.erase(c);
+}
 Page* pageOf(JSContextRef c) { return PG(c); }
 JSValueRef jsStr(JSContextRef c, sv s) { JSStringRef j; if (memchr(s.data(), 0, s.size())) { NSString* n = ns(s); j = JSStringCreateWithCFString((__bridge CFStringRef)n); } else { char b[256]; if (s.size() < 256) { memcpy(b, s.data(), s.size()); b[s.size()] = 0; j = JSStringCreateWithUTF8CString(b); } else j = JSStringCreateWithUTF8CString(Str(s).c_str()); } JSValueRef v = JSValueMakeString(c, j); JSStringRelease(j); return v; }
 Str toStr(JSContextRef c, JSValueRef v) { if (!v) return ""; JSStringRef s = JSValueToStringCopy(c, v, nullptr); if (!s) return ""; size_t n = JSStringGetMaximumUTF8CStringSize(s); Str o; if (n < 512) { char b[512]; size_t k = JSStringGetUTF8CString(s, b, 512); o.assign(b, k ? k - 1 : 0); } else { o.resize(n); size_t k = JSStringGetUTF8CString(s, o.data(), n); o.resize(k ? k - 1 : 0); } JSStringRelease(s); return o; }
 uint32_t u8to16(sv s, uint32_t off) { uint32_t n = 0; off = std::min<uint32_t>(off, (uint32_t)s.size()); for (uint32_t i = 0; i < off; i++) { unsigned char c = s[i]; if ((c & 0xC0) != 0x80) n += c >= 0xF0 ? 2 : 1; } return n; }
 uint32_t u16to8(sv s, uint32_t off) { uint32_t i = 0, n = 0; while (i < s.size() && n < off) { unsigned char c = s[i]; n += c >= 0xF0 ? 2 : 1; i += c >= 0xF0 ? 4 : c >= 0xE0 ? 3 : c >= 0xC0 ? 2 : 1; } return std::min<uint32_t>(i, (uint32_t)s.size()); }
-// Each script heap releases only its own records: a weak handle must go back to the heap it came from.
-void drainFinalizers(JSContextGroupRef g, bool heapGone) { std::vector<WrapRec*> l; { std::lock_guard k(gDeadMx); auto m = std::partition(gDead.begin(), gDead.end(), [&](WrapRec* r) { return r->group != g; }); l.assign(m, gDead.end()); gDead.erase(m, gDead.end()); } for (auto* r : l) { if (r->n->wrapper == r) r->n->wrapper = nullptr; if (!heapGone) JSWeakRelease(g, (JSWeakRef)r->weak); r->n->deref(); delete r; } }
+static JSObjectRef weakGet(WrapRec* r) {
+  if (!r || !r->weak) return nullptr;
+  @autoreleasepool {
+    JSValue* v = [(__bridge JSManagedValue*)r->weak value];
+    return v ? (JSObjectRef)v.JSValueRef : nullptr;
+  }
+}
+// Each script heap releases only its own records.
+void drainFinalizers(JSContextGroupRef g, bool heapGone) {
+  std::vector<WrapRec*> l;
+  { std::lock_guard k(gDeadMx); auto m = std::partition(gDead.begin(), gDead.end(), [&](WrapRec* r) { return r->group != g; }); l.assign(m, gDead.end()); gDead.erase(m, gDead.end()); }
+  for (auto* r : l) {
+    if (r->page) r->page->wraps.erase(r);
+    if (r->n->wrapper == r) r->n->wrapper = nullptr;
+    if (r->weak) { @autoreleasepool { CFBridgingRelease(r->weak); } r->weak = nullptr; }
+    r->n->deref();
+    delete r;
+  }
+}
 
-bool wrapAlive(Node* n) { auto* r = (WrapRec*)n->wrapper; if (!r) return false; if (r->prot || JSWeakGetObject((JSWeakRef)r->weak)) return true; n->wrapper = nullptr; return false; }
+bool wrapAlive(Node* n) { auto* r = (WrapRec*)n->wrapper; if (!r) return false; if (r->prot || weakGet(r)) return true; n->wrapper = nullptr; return false; }
 JSValueRef Page::wrap(Node* n) {
-  if (!n) return JSValueMakeNull(js); if (auto* r = (WrapRec*)n->wrapper) { if (r->prot) return r->obj; if (JSObjectRef o = JSWeakGetObject((JSWeakRef)r->weak)) return o; n->wrapper = nullptr; }
-  auto* r = new WrapRec{n, nullptr, nullptr, false, group}; n->ref(); JSClassRef k = gNodeClass;
+  if (!n) return JSValueMakeNull(js); if (auto* r = (WrapRec*)n->wrapper) { if (r->prot) return r->obj; if (JSObjectRef o = weakGet(r)) return o; n->wrapper = nullptr; }
+  auto* r = new WrapRec{n, nullptr, nullptr, false, group, this}; n->ref(); JSClassRef k = gNodeClass;
   JSObjectRef o; {
     Str key = n->type == NodeType::Text ? "text" : n->type == NodeType::Comment ? "comment" : n->type == NodeType::Doctype ? "doctype" : n->type == NodeType::Fragment ? "fragment" : "document";
     if (Element* e = n->asElement()) { auto it = tagKinds.find(e->tag); k = e->ns != NS::HTML ? kinds["svg"] : it != tagKinds.end() ? it->second : kinds["element"]; } else k = kinds[key];
     o = JSObjectMake(js, k ? k : gNodeClass, r);
-  } r->obj = o; r->weak = JSWeakCreate(group, o); n->wrapper = r; JSObjectRef p = nullptr;
+  }
+  r->obj = o;
+  @autoreleasepool { r->weak = (void*)CFBridgingRetain([[JSManagedValue alloc] initWithValue:[JSValue valueWithJSValueRef:o inContext:moduleCtx_]]); }
+  wraps.insert(r);
+  n->wrapper = r; JSObjectRef p = nullptr;
   if (Element* e = n->asElement()) { if (e->ns != NS::HTML) p = protos["svg"]; else { auto it = tagProtos.find(e->tag); p = it != tagProtos.end() ? it->second : contains(atomStr(e->tag), "-") || (e->tag >= T::section && e->tag <= T::main) || true ? protos["element"] : protos["unknown"]; } }
   else p = protos[n->type == NodeType::Text ? "text" : n->type == NodeType::Comment ? "comment" : n->type == NodeType::Doctype ? "doctype" : n->type == NodeType::Fragment ? "fragment" : "document"];
   if (p) JSObjectSetPrototype(js, o, p); if (n->connected || n == doc) { r->prot = true; JSValueProtect(js, o); } return o;
@@ -81,7 +118,7 @@ static Node* cloneNode(Node* s, Document* d, bool deep) {
 }
 FN(clone) { N0 if (e->type == NodeType::Document) return NUL; Node* k = cloneNode(e, PG(c)->doc, truthy(c, n, a, 1)); PG(c)->inert(e, k); return W(k); }
 FN(compare) { N0 Node* b = node(c, n, a, 1); if (!b || e == b) return NUM(0); if (e->containsNode(b)) return NUM(16 | 4); if (b->containsNode(e)) return NUM(8 | 2); std::vector<Node*> x, y; for (Node* k = e; k; k = k->parent) x.push_back(k); for (Node* k = b; k; k = k->parent) y.push_back(k); if (x.back() != y.back()) return NUM(1 | 32 | (e < b ? 4 : 2)); while (x.back() == y.back()) { x.pop_back(); y.pop_back(); } for (Node* k = x.back(); k; k = k->next) if (k == y.back()) return NUM(4); return NUM(2); }
-static const std::vector<Selector>* selCache(const Str& s) { static std::unordered_map<Str, std::pair<bool, std::vector<Selector>>> m; auto it = m.find(s); if (it == m.end()) { if (m.size() > 4000) m.clear(); bool ok = true; auto l = parseSelectorList(s, &ok); it = m.emplace(s, std::pair{ok && !l.empty(), std::move(l)}).first; } return it->second.first ? &it->second.second : nullptr; }
+static const std::vector<Selector>* selCache(const Str& s) { static thread_local std::unordered_map<Str, std::pair<bool, std::vector<Selector>>> m; auto it = m.find(s); if (it == m.end()) { if (m.size() > 4000) m.clear(); bool ok = true; auto l = parseSelectorList(s, &ok); it = m.emplace(s, std::pair{ok && !l.empty(), std::move(l)}).first; } return it->second.first ? &it->second.second : nullptr; }
 static bool any(const std::vector<Selector>& l, Element* e, const Element* sc) { for (auto& s : l) if (s.pe == PseudoElt::None && matches(s, e, sc)) return true; return false; }
 FN(query) { N0 Str s = S(c, n, a, 1); auto* l = selCache(s); if (!l) return UNDEF; bool one = truthy(c, n, a, 2); Element* sc = e->asElement(); Vals v(c); if (e->type == NodeType::Document && l->size() == 1 && l->front().c.size() == 1 && l->front().c[0].parts.size() == 1 && l->front().c[0].parts[0].k == Simple::Id && one) { auto it = PG(c)->doc->ids.find(l->front().c[0].parts[0].a); return it == PG(c)->doc->ids.end() || it->second.empty() ? NUL : W(it->second[0]); } for (Node* k = e->nextInTree(e); k; k = k->nextInTree(e)) if (Element* x = k->asElement(); x && any(*l, x, sc)) { if (one) return W(x); v.push_back(W(x)); } return one ? NUL : arr(c, v); }
 FN(byTag) { N0 Str t = S(c, n, a, 1); Atom L = intern(toLower(t)), R = intern(t); bool all = t == "*"; Vals v(c); for (Node* k = e->nextInTree(e); k; k = k->nextInTree(e)) if (Element* x = k->asElement(); x && (all || x->tag == L || x->tag == R)) v.push_back(W(x)); return arr(c, v); }
@@ -165,20 +202,83 @@ FN(checked) { E0 return BOOL_(e->checked); } FN(setChecked) { E0 bool v = truthy
 FN(focus) { Element* e = elem(c, n, a, 0); PG(c)->flush(); if (e && !e->isFocusable()) return UNDEF; PG(c)->setFocus(e, e && e->isTextControl(), e && !truthy(c, n, a, 1)); return UNDEF; } FN(focusable) { E0 return BOOL_(e->isFocusable()); } FN(active) { return W(PG(c)->doc->focused); } FN(editable) { N0 return BOOL_(PG(c)->editableRoot(e) != nullptr); }
 FN(click) { E0 PG(c)->click(e); return UNDEF; } FN(capture) { Element* e = elem(c, n, a, 0); if (!e || e->connected) PG(c)->capture = e; return UNDEF; }
 FN(fullscreen) { Page* p = PG(c); return n ? BOOL_(p->setFullscreen(elem(c, n, a, 0))) : W(p->fullscreenEl); }
-FN(image) { E0 Str u = PG(c)->imageUrlFor(e).first; auto im = PG(c)->images.peek(u); return nums(c, {im && im->state == Image::Ready ? (double)im->w : 0, im && im->state == Image::Ready ? (double)im->h : 0, u.empty() || (im && im->state >= Image::Ready) ? 1. : 0}); }
+FN(image) { E0 Str u = PG(c)->imageUrlFor(e).first; auto im = PG(c)->cachedImage(e); return nums(c, {im && im->state == Image::Ready ? (double)im->w : 0, im && im->state == Image::Ready ? (double)im->h : 0, u.empty() || (im && im->state >= Image::Ready) ? 1. : 0}); }
 FN(setSheet) { E0 PG(c)->setSheet(e, S(c, n, a, 1)); return UNDEF; }
 FN(log) { PG(c)->log(S(c, n, a, 0), S(c, n, a, 1)); return UNDEF; } FN(now) { return NUM(nowMs()); } FN(online) { return BOOL_(PG(c)->online); } FN(navAt) { double t = PG(c)->navT0; return NUM(t ? t : nowMs()); }
 FN(resolve) { return jsStr(c, PG(c)->resolve(S(c, n, a, 0))); } FN(join) { return jsStr(c, resolveUrl(S(c, n, a, 0), S(c, n, a, 1))); } FN(url) { return jsStr(c, PG(c)->url()); } FN(referrer) { return jsStr(c, PG(c)->referrer); }
 FN(cookie) { return jsStr(c, PG(c)->net->cookies(PG(c)->url())); } FN(setCookie) { PG(c)->net->setCookie(PG(c)->url(), S(c, n, a, 0)); return UNDEF; } FN(ready) { return jsStr(c, PG(c)->readyState); } FN(visible) { return BOOL_(PG(c)->client->visible()); } FN(windowFocus) { return BOOL_(PG(c)->client->focused()); } FN(current) { return W(PG(c)->currentScript); }
 FN(write) { PG(c)->documentWrite(S(c, n, a, 0)); return UNDEF; } FN(navigate) { Page* p = PG(c); Str u = S(c, n, a, 0); bool r = truthy(c, n, a, 1); uint64_t g = p->gen; soon(^{ if (p->gen == g) p->navigate(u, r); }); return UNDEF; }
-FN(submit) { Page* p = PG(c); Str u = S(c, n, a, 0), b = S(c, n, a, 1); uint64_t g = p->gen; soon(^{ if (p->gen == g) p->load(u, b, false, true); }); return UNDEF; } FN(reload) { Page* p = PG(c); soon(^{ p->reload(); }); return UNDEF; } FN(go) { PG(c)->go((int)num(c, n, a, 0)); return UNDEF; } FN(pushState) { return NUM(PG(c)->pushState(S(c, n, a, 1), truthy(c, n, a, 2))); } FN(historyLength) { return NUM(PG(c)->historyLength()); }
+FN(submit) { Page* p = PG(c); Str u = S(c, n, a, 0), b = S(c, n, a, 1); uint64_t g = p->gen; soon(^{ if (p->gen == g) p->load(u, b, false, true); }); return UNDEF; }
+FN(reload) { Page* p = PG(c); uint64_t g = p->gen; soon(^{ if (p->gen == g) p->reload(); }); return UNDEF; }
+FN(fragment) { Page* p = PG(c); p->fragment(S(c, n, a, 0), false); return UNDEF; }
+FN(manualScroll) { Page* p = PG(c); if (n) p->setManualScroll(truthy(c, n, a, 0)); return BOOL_(p->manualScroll()); }
+FN(go) { double d = num(c, n, a, 0); if (d >= INT_MIN && d <= INT_MAX) PG(c)->go((int)d); return UNDEF; } FN(pushState) { return NUM(PG(c)->pushState(S(c, n, a, 1), truthy(c, n, a, 2))); } FN(historyLength) { return NUM(PG(c)->historyLength()); }
 FN(exec) { Page* p = PG(c); Str k = toLower(S(c, n, a, 0)); if (k == "copy" || k == "cut") { if (!p->gesture()) return BOOL_(false); Str t = p->copy(k == "cut"); if (!t.empty()) p->client->setClipboard(t); return BOOL_(true); } if (k == "inserttext") { p->insertText(S(c, n, a, 1)); return BOOL_(true); } if (k == "selectall") { p->selectAll(); return BOOL_(true); } if (k == "delete") return BOOL_(p->command("deleteBackward")); return BOOL_(false); }
 FN(observe) { PG(c)->observing = truthy(c, n, a, 0); return UNDEF; } FN(open) { Page* p = PG(c); Str u = S(c, n, a, 0); bool self = S(c, n, a, 1) == "_self"; uint64_t g = p->gen; soon(^{ if (p->gen == g) { (void)self; p->navigate(u, false); } }); return UNDEF; }
 FN(dialog) { return BOOL_(PG(c)->ask(S(c, n, a, 0), S(c, n, a, 1))); } FN(clip) { if (!PG(c)->gesture()) return BOOL_(false); PG(c)->client->setClipboard(S(c, n, a, 1)); return BOOL_(true); }
-static std::function<void(Str)> cbStr(Page* p, JSObjectRef f) { if (!f) return [](Str) {}; JSValueProtect(p->js, f); uint64_t g = p->gen; return [=](Str s) { if (p->gen != g || !p->js) return; JSValueRef v = jsStr(p->js, s); JSObjectCallAsFunction(p->js, f, nullptr, 1, &v, nullptr); p->runInserted(); p->wake(); }; }
-FN(notify) { Str op = S(c, n, a, 0); JSObjectRef f = nullptr; std::vector<Str> l; for (size_t i = 1; i < n; i++) if (auto g = fnArg(c, n, a, i)) f = g; else l.push_back(S(c, n, a, i)); return jsStr(c, PG(c)->client->notify(op, l, cbStr(PG(c), f))); }
+static std::function<void(Str)> cbStr(Page* p, JSObjectRef f) {
+  if (!f) return [](Str) {};
+  JSValueProtect(p->js, f);
+  auto a = p->alive_;
+  uint64_t g = p->gen;
+  // Notification callbacks can be released on an AppKit or system queue.
+  // Balance protection on the page loop while this document still exists.
+  auto keep = std::shared_ptr<void>(nullptr, [=](void*) {
+    soon(^{ if (*a && p->gen == g && p->js) JSValueUnprotect(p->js, f); });
+  });
+  return [=](Str s) {
+    (void)keep;
+    if (!*a || p->gen != g || !p->js) return;
+    JSValueRef v = jsStr(p->js, s);
+    JSObjectCallAsFunction(p->js, f, nullptr, 1, &v, nullptr);
+    p->runInserted(); p->wake();
+  };
+}
+FN(notify) { Str op = S(c, n, a, 0); JSObjectRef f = nullptr; std::vector<Str> l; for (size_t i = 1; i < n; i++) if (auto g = fnArg(c, n, a, i)) f = g; else l.push_back(S(c, n, a, i)); if (PG(c)->parent) return jsStr(c, "denied"); return jsStr(c, PG(c)->client->notify(op, l, cbStr(PG(c), f))); }
 FN(media) { E0 return PG(c)->mediaCall(e, S(c, n, a, 1), n > 2 && !JSValueIsObject(c, a[2]) ? S(c, n, a, 2) : Str(), n > 2 && JSValueIsObject(c, a[2]) ? a[2] : n > 3 ? a[3] : UNDEF); }
-FN(fontLoad) { return NUM(webFaceState(toLower(S(c, n, a, 0)), (int)num(c, n, a, 1), truthy(c, n, a, 2))); } FN(fontAdd) { Page* p = PG(c); WebFace f; f.family = toLower(S(c, n, a, 0)); f.url = p->resolve(S(c, n, a, 1)); f.w0 = (int)num(c, n, a, 2); f.w1 = (int)num(c, n, a, 3); f.italic = truthy(c, n, a, 4); f.ranged = truthy(c, n, a, 5); addWebFace(std::move(f)); return UNDEF; }
+FN(mse) {
+  Page* p = PG(c); Str op = S(c, n, a, 0);
+  if (op == "create") { uint64_t id = p->nextMseId_++; p->mseSources[id] = std::make_shared<MseSource>(id, p); return NUM((double)id); }
+  if (op == "bindUrl") { p->mseUrls[S(c, n, a, 2)] = (uint64_t)num(c, n, a, 1); return UNDEF; }
+  if (op == "revokeUrl") { p->mseUrls.erase(S(c, n, a, 1)); return UNDEF; }
+  if (op == "attach") {
+    uint64_t id = (uint64_t)num(c, n, a, 1); Element* e = elem(c, n, a, 2); if (!e) return UNDEF;
+    if (id == 0) { if (Media* m = p->media(e, false)) m->attachMse(nullptr); return UNDEF; }
+    if (auto it = p->mseSources.find(id); it != p->mseSources.end()) p->media(e, true)->attachMse(it->second);
+    return UNDEF;
+  }
+  uint64_t id = (uint64_t)num(c, n, a, 1);
+  auto sit = p->mseSources.find(id);
+  if (sit == p->mseSources.end()) return UNDEF;
+  auto& src = sit->second;
+  if (op == "setDuration") { src->explicitDuration = n > 2 ? JSValueToNumber(c, a[2], nullptr) : NAN; src->tick(); return UNDEF; }
+  if (op == "addBuffer") { Str err; if (!src->addBuffer(S(c, n, a, 2), err)) return NUL; return NUM((double)(src->buffers.size() - 1)); }
+  if (op == "removeBuffer") { return BOOL_(src->removeBuffer((size_t)num(c, n, a, 2))); }
+  if (op == "endOfStream") { src->endOfStream(n > 2 ? S(c, n, a, 2) : Str()); return UNDEF; }
+  if (op == "readyState") { return jsStr(c, src->readyState); }
+  if (op == "destroy") { src->detach(); p->mseSources.erase(sit); return UNDEF; }
+  int idx = (int)num(c, n, a, 2, -1);
+  if (op == "buffered") {
+    auto r = (idx >= 0 && (size_t)idx < src->buffers.size()) ? src->buffers[(size_t)idx]->buffered() : src->buffered();
+    Vals out(c);
+    for (auto [s0, e0] : r) { JSValueRef pair[2] = {NUM(s0), NUM(e0)}; out.push_back(JSObjectMakeArray(c, 2, pair, nullptr)); }
+    return arr(c, out);
+  }
+  if (idx < 0 || (size_t)idx >= src->buffers.size()) return UNDEF;
+  auto& buf = src->buffers[(size_t)idx];
+  if (op == "append") {
+    sv data = bytes(c, n, a, 3); Str err;
+    bool ok = buf->append((const uint8_t*)data.data(), data.size(), err);
+    if (ok) { src->tick(); p->mediaTick(); }
+    return BOOL_(ok);
+  }
+  if (op == "remove") { buf->remove(num(c, n, a, 3), num(c, n, a, 4)); return UNDEF; }
+  if (op == "abort") { buf->abort(); return UNDEF; }
+  if (op == "setOffset") { buf->timestampOffset = num(c, n, a, 3); return UNDEF; }
+  if (op == "setWindow") { buf->appendWindowStart = num(c, n, a, 3); buf->appendWindowEnd = n > 4 ? JSValueToNumber(c, a[4], nullptr) : INFINITY; return UNDEF; }
+  return UNDEF;
+}
+FN(fontLoad) { if (PG(c)->parent) return NUM(-1); return NUM(webFaceState(toLower(S(c, n, a, 0)), (int)num(c, n, a, 1), truthy(c, n, a, 2))); } FN(fontAdd) { Page* p = PG(c); if (p->parent) return UNDEF; WebFace f; f.family = toLower(S(c, n, a, 0)); f.url = p->resolve(S(c, n, a, 1)); f.w0 = (int)num(c, n, a, 2); f.w1 = (int)num(c, n, a, 3); f.italic = truthy(c, n, a, 4); f.ranged = truthy(c, n, a, 5); addWebFace(std::move(f)); return UNDEF; }
 FN(canvas) { E0 JSValueRef out = UNDEF; canvasOp(PG(c), e, S(c, n, a, 1), c, n - 2, a + 2, out); return out; }
 FN(timer) { return NUM(PG(c)->addTimer(num(c, n, a, 0), truthy(c, n, a, 1))); } FN(clearTimer) { PG(c)->clearTimer((uint32_t)num(c, n, a, 0)); return UNDEF; } FN(task) { if (auto f = fnArg(c, n, a, 0)) PG(c)->task(f); return UNDEF; } FN(wake) { PG(c)->wake(); return UNDEF; }
 FN(store) { Storage& s = PG(c)->storage(S(c, n, a, 0) == "local"); Str op = S(c, n, a, 1); if (op == "keys") { Vals v(c); for (auto& k : s.order) v.push_back(jsStr(c, k)); return arr(c, v); } Str k = S(c, n, a, 2); if (op == "get") { auto it = s.kv.find(k); return it == s.kv.end() ? NUL : jsStr(c, it->second); } auto it = s.kv.find(k); size_t had = it == s.kv.end() ? 0 : k.size() + it->second.size(); if (op == "set") { Str v = S(c, n, a, 3); if (had && it->second == v) return BOOL_(true); if (s.size - had + k.size() + v.size() > 6u << 20) return BOOL_(false); s.size += k.size() + v.size() - had; if (it == s.kv.end()) { s.order.push_back(k); s.kv[k] = v; } else it->second = v; } else if (op == "del") { if (it == s.kv.end()) return BOOL_(true); s.size -= had; s.kv.erase(it); std::erase(s.order, k); } else if (op == "clear") { if (s.kv.empty()) return BOOL_(true); s.kv.clear(); s.order.clear(); s.size = 0; } if (&s == &PG(c)->storage(true)) PG(c)->storageDirty(); return BOOL_(true); }
@@ -200,8 +300,16 @@ static void gmul(uint64_t& zh, uint64_t& zl, const uint64_t T[16][2]) { static c
 static uint64_t be(const uint8_t* p) { uint64_t v = 0; for (int i = 0; i < 8; i++) v = v << 8 | p[i]; return v; }
 static B16 ghash(const uint8_t H[16], sv aad, sv ct) { uint64_t T[16][2] = {}; uint64_t h = be(H), l = be(H + 8); T[8][0] = h; T[8][1] = l; for (int i = 4; i; i >>= 1) { uint64_t c = l & 1; l = h << 63 | l >> 1; h = h >> 1 ^ (c ? 0xe100000000000000ull : 0); T[i][0] = h; T[i][1] = l; } for (int i = 2; i < 16; i <<= 1) for (int j = 1; j < i; j++) { T[i + j][0] = T[i][0] ^ T[j][0]; T[i + j][1] = T[i][1] ^ T[j][1]; } uint64_t zh = 0, zl = 0; auto run = [&](sv d) { for (size_t i = 0; i < d.size(); i += 16) { uint8_t b[16] = {}; memcpy(b, d.data() + i, std::min<size_t>(16, d.size() - i)); zh ^= be(b); zl ^= be(b + 8); gmul(zh, zl, T); } }; run(aad); run(ct); zh ^= (uint64_t)aad.size() * 8; zl ^= (uint64_t)ct.size() * 8; gmul(zh, zl, T); B16 o; for (int i = 0; i < 8; i++) { o[i] = zh >> (56 - 8 * i); o[8 + i] = zl >> (56 - 8 * i); } return o; }
 static bool ctr(sv key, const uint8_t iv[16], sv in, Str& out) { CCCryptorRef r; if (CCCryptorCreateWithMode(kCCEncrypt, kCCModeCTR, kCCAlgorithmAES, ccNoPadding, iv, key.data(), key.size(), nullptr, 0, 0, kCCModeOptionCTR_BE, &r)) return false; out.resize(in.size()); size_t m = 0; CCCryptorUpdate(r, in.data(), in.size(), out.data(), out.size(), &m); CCCryptorRelease(r); return true; }
+extern "C" int facet_aes_gcm_128(bool, const uint8_t*, size_t, const uint8_t*, size_t, const uint8_t*, size_t, const uint8_t*, size_t, uint8_t*);
 bool aesGcm(bool encrypt, sv key, sv iv, sv in, sv aad, int tagLen, Str& out) {
   if (tagLen < 4 || tagLen > 16) return false;
+  if (tagLen == 16 && iv.size() >= 12) {
+    if (!encrypt && in.size() < 16) return false;
+    Str o(encrypt ? in.size() + 16 : in.size() - 16, 0);
+    if (!facet_aes_gcm_128(encrypt, (const uint8_t*)key.data(), key.size(), (const uint8_t*)iv.data(), iv.size(), in.empty() ? nullptr : (const uint8_t*)in.data(), in.size(), aad.empty() ? nullptr : (const uint8_t*)aad.data(), aad.size(), o.empty() ? nullptr : (uint8_t*)o.data())) return false;
+    out = std::move(o);
+    return true;
+  }
   uint8_t H[16] = {}, z[16] = {}; size_t m = 0; if (CCCrypt(kCCEncrypt, kCCAlgorithmAES, kCCOptionECBMode, key.data(), key.size(), nullptr, z, 16, H, 16, &m)) return false; uint8_t J[16] = {}; if (iv.size() == 12) { memcpy(J, iv.data(), 12); J[15] = 1; } else { B16 g = ghash(H, "", iv); memcpy(J, g.data(), 16); }
   uint8_t K[16]; CCCrypt(kCCEncrypt, kCCAlgorithmAES, kCCOptionECBMode, key.data(), key.size(), nullptr, J, 16, K, 16, &m); uint8_t I[16]; memcpy(I, J, 16); for (int i = 15; i > 11 && !++I[i]; i--) {} sv ct = in; if (!encrypt) { if ((int)in.size() < tagLen) return false; ct = in.substr(0, in.size() - tagLen); }
   Str o; if (encrypt) { if (!ctr(key, I, in, o)) return false; B16 t = ghash(H, aad, o); for (int i = 0; i < tagLen; i++) o += (char)(t[i] ^ K[i]); } else { B16 t = ghash(H, aad, ct); uint8_t d = 0; for (int i = 0; i < tagLen; i++) d |= (uint8_t)in[ct.size() + i] ^ t[i] ^ K[i]; if (d) return false; if (!ctr(key, I, ct, o)) return false; } out = std::move(o); return true;
@@ -209,25 +317,109 @@ bool aesGcm(bool encrypt, sv key, sv iv, sv in, sv aad, int tagLen, Str& out) {
 FN(aes) { Str m = S(c, n, a, 0); bool en = truthy(c, n, a, 1); sv k = bytes(c, n, a, 2), iv = bytes(c, n, a, 3), d = bytes(c, n, a, 4), ad = bytes(c, n, a, 5); Str o; if (k.size() != 16 && k.size() != 24 && k.size() != 32) return NUL; if (m == "AES-GCM") { int tl = (int)num(c, n, a, 6, 128); if (tl != 32 && tl != 64 && (tl < 96 || tl > 128 || tl % 8)) return NUL; if (!aesGcm(en, k, iv, d, ad, tl / 8, o)) return NUL; } else if (m == "AES-CTR") { if (iv.size() != 16 || !ctr(k, (const uint8_t*)iv.data(), d, o)) return NUL; } else if (m == "AES-CBC") { if (iv.size() != 16) return NUL; o.resize(d.size() + 16); size_t w = 0; if (CCCrypt(en ? kCCEncrypt : kCCDecrypt, kCCAlgorithmAES, kCCOptionPKCS7Padding, k.data(), k.size(), iv.data(), d.data(), d.size(), o.data(), o.size(), &w)) return NUL; o.resize(w); } else return NUL; return buffer(c, o.data(), o.size()); }
 
 // ---- network
-FN(blobUrl) { Page* p = PG(c); sv b = bytes(c, n, a, 0); Str u = "blob:" + originOf(p->url()) + "/" + str(NSUUID.UUID.UUIDString.lowercaseString); p->blobs[u] = {[NSData dataWithBytes:b.data() length:b.size()], S(c, n, a, 1)}; return jsStr(c, u); } FN(revoke) { Str u = S(c, n, a, 0); PG(c)->blobs.erase(u); PG(c)->images.orphan(u); return UNDEF; }
-static std::unordered_map<uint64_t, std::array<JSObjectRef, 3>> gFetchFns;  // protected callbacks of running requests
+FN(blobUrl) { Page* p = PG(c); sv b = bytes(c, n, a, 0); Str u = "blob:" + originOf(p->url()) + "/" + str(NSUUID.UUID.UUIDString.lowercaseString); p->setBlob(u, [NSData dataWithBytes:b.data() length:b.size()], S(c, n, a, 1)); return jsStr(c, u); } FN(revoke) { Str u = S(c, n, a, 0); PG(c)->eraseBlob(u); PG(c)->images.orphan(u); return UNDEF; }
+static bool isSimpleMethod(const Str& m) { return m == "GET" || m == "HEAD" || m == "POST"; }
+static bool hasUnsafeHeaderByte(sv v, bool accept) {
+  if (v.size() > 128) return true;
+  for (unsigned char c : v) {
+    if ((c < 0x20 && c != '\t') || c == 0x7f) return true;
+    if (accept && sv("\"():<>?@[\\]{}").find((char)c) != sv::npos) return true;
+  }
+  return false;
+}
+static bool isSimpleHeader(const Str& k, sv v) {
+  if (k == "accept" || k == "accept-language") return !hasUnsafeHeaderByte(v, true);
+  if (k == "content-language") {
+    if (v.size() > 128) return false;
+    for (unsigned char c : v) if (!(isalnum(c) || sv(" *,-.;=").find((char)c) != sv::npos)) return false;
+    return true;
+  }
+  if (k == "content-type") {
+    if (hasUnsafeHeaderByte(v, false)) return false;
+    Str ess = toLower(trim(v.substr(0, v.find(';'))));
+    return ess == "application/x-www-form-urlencoded" || ess == "multipart/form-data" || ess == "text/plain";
+  }
+  return false;
+}
+static std::set<Str> headerTokens(sv v, bool upper) {
+  std::set<Str> out;
+  for (sv part : splitTop(v, ',')) {
+    sv t = trim(part);
+    if (t.empty()) continue;
+    Str s(t);
+    for (char& ch : s) ch = (char)(upper ? toupper((unsigned char)ch) : tolower((unsigned char)ch));
+    out.insert(std::move(s));
+  }
+  return out;
+}
 FN(fetch) {
-  Page* p = PG(c); Request r; r.url = S(c, n, a, 0); if (size_t h = r.url.find('#'); h != Str::npos) r.url.resize(h); r.method = S(c, n, a, 1); r.credentials = S(c, n, a, 4); r.mode = S(c, n, a, 5); r.referrer = p->url(); r.origin = originOf(p->url());
+  Page* p = PG(c); Request r; r.url = S(c, n, a, 0); if (size_t h = r.url.find('#'); h != Str::npos) r.url.resize(h); r.method = S(c, n, a, 1); for (char& ch : r.method) ch = (char)toupper((unsigned char)ch); r.credentials = S(c, n, a, 4); r.mode = S(c, n, a, 5); r.referrer = p->url(); r.origin = originOf(p->url());
   if (n > 2 && JSValueIsObject(c, a[2])) for (unsigned i = 0;; i++) { JSValueRef q = JSObjectGetPropertyAtIndex(c, (JSObjectRef)a[2], i, nullptr); if (!JSValueIsObject(c, q)) break; Str k = toLower(toStr(c, JSObjectGetPropertyAtIndex(c, (JSObjectRef)q, 0, nullptr))); static const std::unordered_set<Str> bad = {"cookie", "host", "origin", "referer", "user-agent", "content-length", "connection"}; if (!bad.count(k) && !sv(k).starts_with("sec-")) r.headers.push_back({k, toStr(c, JSObjectGetPropertyAtIndex(c, (JSObjectRef)q, 1, nullptr))}); }
   if (n > 3 && JSValueIsObject(c, a[3])) { sv b = bytes(c, n, a, 3); r.body = [NSData dataWithBytes:b.data() length:b.size()]; }
-  JSObjectRef f[3] = {fnArg(c, n, a, 6), fnArg(c, n, a, 7), fnArg(c, n, a, 8)}; for (auto x : f) JSValueProtect(c, x); uint64_t g = p->gen, id = p->nextFetch++; gFetchFns[id] = {f[0], f[1], f[2]}; JSObjectRef f0 = f[0], f1 = f[1], f2 = f[2]; auto live = [p, g] { return p->gen == g && p->js; };
+  JSObjectRef f[3] = {fnArg(c, n, a, 6), fnArg(c, n, a, 7), fnArg(c, n, a, 8)}; for (auto x : f) JSValueProtect(c, x); uint64_t g = p->gen, id = p->nextFetch++; p->fetchFns_[id] = {f[0], f[1], f[2]}; JSObjectRef f0 = f[0], f1 = f[1], f2 = f[2]; auto live = [p, g] { return p->gen == g && p->js; };
   auto call = [p](JSObjectRef fn, std::initializer_list<JSValueRef> v) { JSValueRef ex = nullptr; JSObjectCallAsFunction(p->js, fn, nullptr, v.size(), v.begin(), &ex); if (ex) p->log("error", "fetch callback: " + toStr(p->js, ex)); p->runInserted(); p->wake(); };
-  auto fin = [=](const Str& e) { if (!live() || !p->fetches_.count(id)) return; p->fetches_.erase(id); call(f2, {jsStr(p->js, e)}); gFetchFns.erase(id); if (live()) for (auto x : {f0, f1, f2}) JSValueUnprotect(p->js, x); };
+  auto fin = [=](const Str& e) { if (!live() || !p->fetches_.count(id)) return; p->fetches_.erase(id); call(f2, {jsStr(p->js, e)}); p->fetchFns_.erase(id); if (live()) for (auto x : {f0, f1, f2}) JSValueUnprotect(p->js, x); };
   auto resp = [=](int st, const Str& u, const std::vector<std::pair<Str, Str>>& hs) { Vals v(p->js); for (auto& [k, x] : hs) { if (k == "set-cookie") continue; JSValueRef q[2] = {jsStr(p->js, k), jsStr(p->js, x)}; v.push_back(JSObjectMakeArray(p->js, 2, q, nullptr)); } call(f0, {JSValueMakeNumber(p->js, st), jsStr(p->js, u), JSObjectMakeArray(p->js, v.size(), v.data(), nullptr)}); };
-  p->fetches_[id] = 0; Str url = r.url; NSData* local = nil; Str mime; if (sv(url).starts_with("blob:")) { if (auto* q = p->blob(url)) { local = q->first; mime = q->second; } } else if (sv(url).starts_with("data:")) parseDataUrl(url, mime, local);
-  if (local || sv(url).starts_with("blob:")) { soon(^{ if (!live() || !p->fetches_.count(id)) return; if (!local) { fin("Not found"); return; } resp(200, url, {{"content-type", mime}, {"content-length", std::to_string(local.length)}}); if (live()) call(f1, {buffer(p->js, local.bytes, local.length)}); fin(""); }); return NUM((double)id); }
+  p->fetches_[id] = 0; Str url = r.url; NSData* local = nil; Str mime; if (sv(url).starts_with("blob:")) { if (auto q = p->blob(url)) { local = q->first; mime = q->second; } } else if (sv(url).starts_with("data:")) parseDataUrl(url, mime, local);
+  if (local || sv(url).starts_with("blob:")) { p->post(^{ if (!live() || !p->fetches_.count(id)) return; if (!local) { fin("Not found"); return; } resp(200, url, {{"content-type", mime}, {"content-length", std::to_string(local.length)}}); if (live()) call(f1, {buffer(p->js, local.bytes, local.length)}); fin(""); }); return NUM((double)id); }
   bool cross = originOf(url) != r.origin, cors = r.mode == "cors", same = r.mode == "same-origin", cred = r.credentials == "include"; Str org = r.origin;
-  if (cross && same) { soon(^{ fin("Blocked: another origin"); }); return NUM((double)id); }
-  auto dark = std::make_shared<bool>(false);  // a reply from elsewhere that this page may not look at
-  p->fetches_[id] = p->net->start(r, {[=](const Response& x) { if (!live() || !p->fetches_.count(id)) return; bool away = cross || (!x.url.empty() && originOf(x.url) != org); if (away && !cors && !same) { *dark = true; resp(0, "", {}); return; } if (away) { Str o = x.header("access-control-allow-origin"); if (same || !(o == org || (o == "*" && !cred)) || (cred && x.header("access-control-allow-credentials") != "true")) { p->log("error", "Blocked by CORS: " + url.substr(0, 120)); uint64_t t = p->fetches_[id]; fin("Blocked by CORS policy"); p->net->cancel(t); return; } } resp(x.status, x.url, x.headers); }, [=](NSData* d) { if (*dark || !live() || !p->fetches_.count(id)) return; [d enumerateByteRangesUsingBlock:^(const void* b, NSRange rg, BOOL*) { if (live() && p->fetches_.count(id)) call(f1, {buffer(p->js, b, rg.length)}); }]; }, fin});
+  if (cross && same) { p->post(^{ fin("Blocked: another origin"); }); return NUM((double)id); }
+  auto sendActual = [=] {
+    if (!live() || !p->fetches_.count(id)) return;
+    auto dark = std::make_shared<bool>(false);  // a reply from elsewhere that this page may not look at
+    p->fetches_[id] = p->net->start(r, {[=](const Response& x) { if (!live() || !p->fetches_.count(id)) return; bool away = cross || (!x.url.empty() && originOf(x.url) != org); if (away && !cors && !same) { *dark = true; resp(0, "", {}); return; } if (away) { Str o = x.header("access-control-allow-origin"); if (same || !(o == org || (o == "*" && !cred)) || (cred && x.header("access-control-allow-credentials") != "true")) { p->log("error", "Blocked by CORS: " + url.substr(0, 120)); uint64_t t = p->fetches_[id]; fin("Blocked by CORS policy"); p->net->cancel(t); return; } } resp(x.status, x.url, x.headers); }, [=](NSData* d) { if (*dark || !live() || !p->fetches_.count(id)) return; [d enumerateByteRangesUsingBlock:^(const void* b, NSRange rg, BOOL*) { if (live() && p->fetches_.count(id)) call(f1, {buffer(p->js, b, rg.length)}); }]; }, fin});
+  };
+  std::set<Str> needSet;
+  if (cross && cors) for (auto& [k, v] : r.headers) if (!isSimpleHeader(k, v)) needSet.insert(k);
+  std::vector<Str> needHeaders(needSet.begin(), needSet.end());
+  bool needPreflight = cross && cors && (!isSimpleMethod(r.method) || !needHeaders.empty());
+  if (!needPreflight) { sendActual(); return NUM((double)id); }
+  Str ckey = org + "|" + (cred ? "1|" : "0|") + url;
+  if (auto it = p->preflights.find(ckey); it != p->preflights.end() && nowMs() < it->second.expires) {
+    const auto& e = it->second;
+    bool mOk = isSimpleMethod(r.method) || e.methods.count(r.method) || (!cred && e.starMethods);
+    bool hOk = true;
+    for (auto& h : needHeaders) if (!(e.headers.count(h) || (!cred && h != "authorization" && e.starHeaders))) { hOk = false; break; }
+    if (mOk && hOk) { sendActual(); return NUM((double)id); }
+  }
+  Request pre; pre.url = url; pre.method = "OPTIONS"; pre.dest = "empty"; pre.mode = "cors"; pre.credentials = "omit"; pre.referrer = p->url(); pre.origin = org;
+  pre.headers.push_back({"Access-Control-Request-Method", r.method});
+  if (!needHeaders.empty()) { Str j; for (auto& h : needHeaders) j += (j.empty() ? "" : ",") + h; pre.headers.push_back({"Access-Control-Request-Headers", j}); }
+  auto preResp = std::make_shared<Response>();
+  p->fetches_[id] = p->net->start(pre, {
+    [preResp](const Response& x) { *preResp = x; },
+    [](NSData*) {},
+    [=](const Str& err) {
+      if (!live() || !p->fetches_.count(id)) return;
+      bool ok = err.empty() && preResp->ok();
+      if (ok) {
+        Str acao = preResp->header("access-control-allow-origin");
+        ok = (acao == org || (acao == "*" && !cred)) && (!cred || preResp->header("access-control-allow-credentials") == "true");
+      }
+      std::set<Str> acam, acah;
+      bool starM = false, starH = false;
+      if (ok) {
+        acam = headerTokens(preResp->header("access-control-allow-methods"), true);
+        acah = headerTokens(preResp->header("access-control-allow-headers"), false);
+        starM = acam.count("*") > 0; starH = acah.count("*") > 0;
+        ok = isSimpleMethod(r.method) || acam.count(r.method) || (!cred && starM);
+        if (ok) for (auto& h : needHeaders) if (!(acah.count(h) || (!cred && h != "authorization" && starH))) { ok = false; break; }
+      }
+      if (!ok) { p->log("error", "Blocked by CORS preflight: " + url.substr(0, 120)); fin("Blocked by CORS policy"); return; }
+      double maxAge = 5;
+      Str ma = preResp->header("access-control-max-age");
+      if (!ma.empty()) {
+        sv t = trim(ma); bool digits = !t.empty(); for (unsigned char ch : t) if (!isdigit(ch)) { digits = false; break; }
+        maxAge = digits ? std::min(600.0, strtod(Str(t).c_str(), nullptr)) : 0;
+      }
+      if (maxAge > 0) p->preflights[ckey] = {nowMs() + maxAge * 1000.0, std::move(acam), std::move(acah), starM, starH};
+      sendActual();
+    },
+    [=](const Str&) { p->post(^{ fin("Blocked by CORS policy"); }); return false; }
+  });
   return NUM((double)id);
 }
-FN(abort) { Page* p = PG(c); auto it = p->fetches_.find((uint64_t)num(c, n, a, 0)); if (it != p->fetches_.end()) { uint64_t t = it->second, id = it->first; p->fetches_.erase(it); p->net->cancel(t); if (auto k = gFetchFns.find(id); k != gFetchFns.end()) { for (auto x : k->second) JSValueUnprotect(c, x); gFetchFns.erase(k); } } return UNDEF; }
+FN(abort) { Page* p = PG(c); auto it = p->fetches_.find((uint64_t)num(c, n, a, 0)); if (it != p->fetches_.end()) { uint64_t t = it->second, id = it->first; p->fetches_.erase(it); p->net->cancel(t); if (auto k = p->fetchFns_.find(id); k != p->fetchFns_.end()) { for (auto x : k->second) JSValueUnprotect(c, x); p->fetchFns_.erase(k); } } return UNDEF; }
 FN(wsOpen) { Page* p = PG(c); std::vector<Str> ps; if (JSValueIsObject(c, a[1])) for (unsigned i = 0;; i++) { JSValueRef v = JSObjectGetPropertyAtIndex(c, (JSObjectRef)a[1], i, nullptr); if (!JSValueIsString(c, v)) break; ps.push_back(toStr(c, v)); } JSObjectRef f[3] = {fnArg(c, n, a, 2), fnArg(c, n, a, 3), fnArg(c, n, a, 4)}; for (auto x : f) JSValueProtect(c, x); JSObjectRef o = f[0], m = f[1], k = f[2]; uint64_t g = p->gen; auto call = [p, g](JSObjectRef fn, const std::function<Vals()>& mk) { if (p->gen != g || !p->js) return; auto v = mk(); JSValueRef ex = nullptr; JSObjectCallAsFunction(p->js, fn, nullptr, v.size(), v.data(), &ex); if (ex) p->log("error", "socket: " + toStr(p->js, ex)); p->runInserted(); p->wake(); };
   auto own = std::make_shared<uint64_t>(0); uint64_t id = *own = p->net->openSocket(S(c, n, a, 0), ps, originOf(p->url()), {[=](Str pr) { call(o, [&] { return Vals(p->js, {jsStr(p->js, pr)}); }); }, [=](NSData* d, bool t) { call(m, [&] { return Vals(p->js, {t ? jsStr(p->js, sv((const char*)d.bytes, d.length)) : buffer(p->js, d.bytes, d.length), JSValueMakeBoolean(p->js, t)}); }); }, [=](int code, Str r, bool cl) { if (p->gen != g || !p->js) return; p->sockets_.erase(*own); call(k, [&] { return Vals(p->js, {JSValueMakeNumber(p->js, code), jsStr(p->js, r), JSValueMakeBoolean(p->js, cl)}); }); if (p->gen == g && p->js) for (auto x : {o, m, k}) JSValueUnprotect(p->js, x); }}); if (id) p->sockets_.insert(id); return NUM((double)id); }
 FN(wsSend) { Page* p = PG(c); if (truthy(c, n, a, 2)) { Str s = S(c, n, a, 1); p->net->sendSocket((uint64_t)num(c, n, a, 0), [NSData dataWithBytes:s.data() length:s.size()], true); } else { sv b = bytes(c, n, a, 1); p->net->sendSocket((uint64_t)num(c, n, a, 0), [NSData dataWithBytes:b.data() length:b.size()], false); } return UNDEF; } FN(wsClose) { PG(c)->net->closeSocket((uint64_t)num(c, n, a, 0), (int)num(c, n, a, 1), S(c, n, a, 2)); return UNDEF; }
@@ -237,13 +429,14 @@ template <class F> static void props(JSContextRef c, JSObjectRef o, F f) { JSPro
 static JSClassRef kindOf(JSContextRef c, JSObjectRef proto) {
   auto get = [&](JSObjectRef o, const char* k) { JSStringRef s = JSStringCreateWithUTF8CString(k); JSValueRef v = JSObjectGetProperty(c, o, s, nullptr); JSStringRelease(s); return v; };
   JSValueRef ctor = get(proto, "constructor"); if (!ctor || !JSValueIsObject(c, ctor)) return gNodeClass; Str n = toStr(c, get((JSObjectRef)ctor, "name")); if (n.ends_with("Base")) n.resize(n.size() - 4);
+  std::lock_guard lk(gClassMx);
   auto& k = gKind[n]; if (!k) { JSClassDefinition d = kJSClassDefinitionEmpty; d.className = n.c_str(); d.parentClass = gNodeClass; d.attributes = kJSClassAttributeNoAutomaticPrototype; k = JSClassCreate(&d); } return k;
 }
 FN(protos) { Page* p = PG(c); props(c, (JSObjectRef)a[0], [&](Str k, JSObjectRef v) { JSValueProtect(c, v); p->protos[k] = v; p->kinds[k] = kindOf(c, v); }); props(c, (JSObjectRef)a[1], [&](Str k, JSObjectRef v) { JSValueProtect(c, v); p->tagProtos[intern(k)] = v; p->tagKinds[intern(k)] = kindOf(c, v); }); return UNDEF; }
 FN(hooks) { Page* p = PG(c); props(c, (JSObjectRef)a[0], [&](Str k, JSObjectRef v) { JSValueProtect(c, v); p->hooks[k] = v; }); return UNDEF; }
 
 // ---- canvas
-void Canvas::reset(int W_, int H_) { w = std::clamp(W_, 0, 8192); h = std::clamp(H_, 0, 8192); if (ctx) CGContextRelease(ctx); if (snap) CGImageRelease(snap); if (path) CGPathRelease(path); snap = nullptr; path = CGPathCreateMutable(); static CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB); ctx = w && h ? CGBitmapContextCreate(nullptr, w, h, 8, 0, cs, (uint32_t)kCGImageAlphaPremultipliedFirst | (uint32_t)kCGBitmapByteOrder32Little) : nullptr; if (ctx) { CGContextTranslateCTM(ctx, 0, h); CGContextScaleCTM(ctx, 1, -1); } }
+void Canvas::reset(int W_, int H_) { w = std::clamp(W_, 0, 8192); h = std::clamp(H_, 0, 8192); originClean = true; if (ctx) CGContextRelease(ctx); if (snap) CGImageRelease(snap); if (path) CGPathRelease(path); snap = nullptr; path = CGPathCreateMutable(); static CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB); ctx = w && h ? CGBitmapContextCreate(nullptr, w, h, 8, 0, cs, (uint32_t)kCGImageAlphaPremultipliedFirst | (uint32_t)kCGBitmapByteOrder32Little) : nullptr; if (ctx) { CGContextTranslateCTM(ctx, 0, h); CGContextScaleCTM(ctx, 1, -1); } }
 Canvas::~Canvas() { if (ctx) CGContextRelease(ctx); if (snap) CGImageRelease(snap); if (path) CGPathRelease(path); if (held) CGPathRelease(held); if (ct) CFRelease(ct); for (auto g : grad) if (g) CGGradientRelease(g); }
 Canvas* canvasOp(Page* p, Element* e, const Str& op, JSContextRef c, size_t n, Args a, JSValueRef& out) {
   Canvas* k = p->canvas(e, true); auto N = [&](size_t i) { return num(c, n, a, i); }; if (op == "reset") { k->reset(N(0), N(1)); if (e->connected) p->doc->needsLayout = true; return k; } CGContextRef x = k->ctx; if (!x) return k; bool drew = false;
@@ -272,26 +465,32 @@ Canvas* canvasOp(Page* p, Element* e, const Str& op, JSContextRef c, size_t n, A
   else if (op == "fill") { bool eo = S(c, n, a, 0) == "evenodd"; if (k->grad[0]) { if (!CGPathIsEmpty(k->path)) { CGContextSaveGState(x); addPath(k->path); eo ? CGContextEOClip(x) : CGContextClip(x); gradFill(); CGContextRestoreGState(x); } } else { addPath(k->path); eo ? CGContextEOFillPath(x) : CGContextFillPath(x); } drew = true; } else if (op == "stroke") { addPath(k->path); CGContextStrokePath(x); drew = true; } else if (op == "clip") { addPath(k->path); if (CGPathIsEmpty(k->path)) CGContextClipToRect(x, CGRectZero); else S(c, n, a, 0) == "evenodd" ? CGContextEOClip(x) : CGContextClip(x); }
   else if (op == "fillRect") { CGRect q = CGRectMake(N(0), N(1), N(2), N(3)); if (k->grad[0]) { CGContextSaveGState(x); CGContextClipToRect(x, q); gradFill(); CGContextRestoreGState(x); } else CGContextFillRect(x, q); drew = true; } else if (op == "strokeRect") { CGContextStrokeRect(x, CGRectMake(N(0), N(1), N(2), N(3))); drew = true; } else if (op == "clearRect") { CGContextClearRect(x, CGRectMake(N(0), N(1), N(2), N(3))); drew = true; }
   else if ((op == "fillText" || op == "strokeText" || op == "measure") && k->ct) { CTLineRef l = line(S(c, n, a, 0)); double w = CTLineGetTypographicBounds(l, nullptr, nullptr, nullptr); if (op == "measure") out = NUM(w); else { double px = N(1), py = N(2); if (k->align == "center") px -= w / 2; else if (k->align == "right" || k->align == "end") px -= w; if (k->base == "top" || k->base == "hanging") py += CTFontGetAscent(k->ct); else if (k->base == "middle") py += (CTFontGetAscent(k->ct) - CTFontGetDescent(k->ct)) / 2; else if (k->base == "bottom") py -= CTFontGetDescent(k->ct); CGContextSaveGState(x); CGContextTranslateCTM(x, px, py); CGContextScaleCTM(x, 1, -1); CGContextSetTextPosition(x, 0, 0); CTLineDraw(l, x); CGContextRestoreGState(x); drew = true; } CFRelease(l); }
-  else if (op == "image") { Element* s = elem(c, n, a, 0); CGImageRef im = nullptr; double iw = 0, ih = 0; if (s && s->tag == T::img) { auto q = p->images.peek(p->imageUrlFor(s).first); if (q && q->state == Image::Ready) { iw = q->w; ih = q->h; bool sy = p->images.sync; p->images.sync = true; im = p->images.bitmap(*q, std::max(q->w, q->h)); p->images.sync = sy; } } else if (s) { bool f; im = p->elementImage(s, f); if (im) { iw = CGImageGetWidth(im); ih = CGImageGetHeight(im); } } if (im) { double sx = 0, sy = 0, sw = iw, sh = ih, dx, dy, dw = iw, dh = ih; if (n >= 9) { sx = N(1); sy = N(2); sw = N(3); sh = N(4); dx = N(5); dy = N(6); dw = N(7); dh = N(8); } else { dx = N(1); dy = N(2); if (n >= 5) { dw = N(3); dh = N(4); } } double fx = CGImageGetWidth(im) / iw, fy = CGImageGetHeight(im) / ih; CGImageRef sub = CGImageCreateWithImageInRect(im, CGRectMake(sx * fx, sy * fy, sw * fx, sh * fy)); if (sub) { CGContextSaveGState(x); CGContextTranslateCTM(x, dx, dy + dh); CGContextScaleCTM(x, 1, -1); CGContextDrawImage(x, CGRectMake(0, 0, dw, dh), sub); CGContextRestoreGState(x); CGImageRelease(sub); drew = true; } } }
-  else if (op == "get") { int X = N(0), Y = N(1), W2 = std::clamp((int)N(2), 0, 8192), H2 = std::clamp((int)N(3), 0, 8192); Str o((size_t)W2 * H2 * 4, 0); auto* s = (uint8_t*)CGBitmapContextGetData(x); size_t bpr = CGBitmapContextGetBytesPerRow(x); for (int y = 0; y < H2; y++) for (int i = 0; i < W2; i++) { int sx = X + i, sy = Y + y; if (sx < 0 || sy < 0 || sx >= k->w || sy >= k->h) continue; uint8_t* q = s + sy * bpr + sx * 4; int A = q[3]; auto u = [&](int v) { return (char)(A ? std::min(255, v * 255 / A) : 0); }; size_t d = ((size_t)y * W2 + i) * 4; o[d] = u(q[2]); o[d + 1] = u(q[1]); o[d + 2] = u(q[0]); o[d + 3] = (char)A; } out = buffer(c, o.data(), o.size()); }
+  else if (op == "image") { Element* s = elem(c, n, a, 0); CGImageRef im = nullptr; double iw = 0, ih = 0; bool srcTaints = false; if (s && s->tag == T::img) { auto q = p->cachedImage(s); if (q && q->state == Image::Ready) { if (!q->originClean) srcTaints = true; iw = q->w; ih = q->h; bool sy = p->images.sync; p->images.sync = true; im = p->images.bitmap(*q, std::max(q->w, q->h)); p->images.sync = sy; } } else if (s) { if (s->tag == T::canvas) { if (Canvas* sc = p->canvas(s, false); sc && !sc->originClean) srcTaints = true; } else if (s->tag == T::video) { Str vu; if (auto* a = s->attr(T::src); a && !a->empty()) vu = p->resolve(*a); else for (Element* ch = s->firstElementChild(); ch; ch = ch->nextElement()) if (ch->tag == T::source && ch->hasAttr(T::src)) { vu = p->resolve(ch->attrOr(T::src)); break; } if (!vu.empty() && !sv(vu).starts_with("data:") && !sv(vu).starts_with("blob:") && originOf(vu) != originOf(p->url())) srcTaints = true; } bool f; im = p->elementImage(s, f); if (im) { iw = CGImageGetWidth(im); ih = CGImageGetHeight(im); } } if (im) { if (srcTaints) k->originClean = false; double sx = 0, sy = 0, sw = iw, sh = ih, dx, dy, dw = iw, dh = ih; if (n >= 9) { sx = N(1); sy = N(2); sw = N(3); sh = N(4); dx = N(5); dy = N(6); dw = N(7); dh = N(8); } else { dx = N(1); dy = N(2); if (n >= 5) { dw = N(3); dh = N(4); } } double fx = CGImageGetWidth(im) / iw, fy = CGImageGetHeight(im) / ih; CGImageRef sub = CGImageCreateWithImageInRect(im, CGRectMake(sx * fx, sy * fy, sw * fx, sh * fy)); if (sub) { CGContextSaveGState(x); CGContextTranslateCTM(x, dx, dy + dh); CGContextScaleCTM(x, 1, -1); CGContextDrawImage(x, CGRectMake(0, 0, dw, dh), sub); CGContextRestoreGState(x); CGImageRelease(sub); drew = true; } } }
+  else if (op == "get") { if (!k->originClean) { out = NUL; return k; } int X = N(0), Y = N(1), W2 = std::clamp((int)N(2), 0, 8192), H2 = std::clamp((int)N(3), 0, 8192); Str o((size_t)W2 * H2 * 4, 0); auto* s = (uint8_t*)CGBitmapContextGetData(x); size_t bpr = CGBitmapContextGetBytesPerRow(x); for (int y = 0; y < H2; y++) for (int i = 0; i < W2; i++) { int sx = X + i, sy = Y + y; if (sx < 0 || sy < 0 || sx >= k->w || sy >= k->h) continue; uint8_t* q = s + sy * bpr + sx * 4; int A = q[3]; auto u = [&](int v) { return (char)(A ? std::min(255, v * 255 / A) : 0); }; size_t d = ((size_t)y * W2 + i) * 4; o[d] = u(q[2]); o[d + 1] = u(q[1]); o[d + 2] = u(q[0]); o[d + 3] = (char)A; } out = buffer(c, o.data(), o.size()); }
   else if (op == "put") { sv b = bytes(c, n, a, 0); int W2 = N(1), H2 = N(2), X = N(3), Y = N(4); auto* s = (uint8_t*)CGBitmapContextGetData(x); size_t bpr = CGBitmapContextGetBytesPerRow(x); if (b.size() >= (size_t)W2 * H2 * 4) for (int y = 0; y < H2; y++) for (int i = 0; i < W2; i++) { int dx = X + i, dy = Y + y; if (dx < 0 || dy < 0 || dx >= k->w || dy >= k->h) continue; auto* q = (const uint8_t*)b.data() + ((size_t)y * W2 + i) * 4; uint8_t* d = s + dy * bpr + dx * 4; int A = q[3]; d[0] = q[2] * A / 255; d[1] = q[1] * A / 255; d[2] = q[0] * A / 255; d[3] = A; } drew = true; }
-  else if (op == "encode") { CGImageRef im = CGBitmapContextCreateImage(x); NSBitmapImageRep* r = [[NSBitmapImageRep alloc] initWithCGImage:im]; CGImageRelease(im); bool jpg = S(c, n, a, 0) == "image/jpeg"; NSData* d = [r representationUsingType:jpg ? NSBitmapImageFileTypeJPEG : NSBitmapImageFileTypePNG properties:jpg ? @{NSImageCompressionFactor: @(num(c, n, a, 1, .92))} : @{}]; out = jsStr(c, str([d base64EncodedStringWithOptions:0])); }
+  else if (op == "encode") { if (!k->originClean) { out = NUL; return k; } CGImageRef im = CGBitmapContextCreateImage(x); NSBitmapImageRep* r = [[NSBitmapImageRep alloc] initWithCGImage:im]; CGImageRelease(im); bool jpg = S(c, n, a, 0) == "image/jpeg"; NSData* d = [r representationUsingType:jpg ? NSBitmapImageFileTypeJPEG : NSBitmapImageFileTypePNG properties:jpg ? @{NSImageCompressionFactor: @(num(c, n, a, 1, .92))} : @{}]; out = jsStr(c, str([d base64EncodedStringWithOptions:0])); }
   if (drew) { if (k->snap) { CGImageRelease(k->snap); k->snap = nullptr; } if (e->connected) p->markPaint(e); } return k;
 }
 
 void installBindings(Page* p) {
-  JSGlobalContextRef c = p->js; gPages[c] = p; for (auto it = gPages.begin(); it != gPages.end();) if (it->second == p && it->first != c) it = gPages.erase(it); else ++it;
-  if (!gNodeClass) { JSClassDefinition d = kJSClassDefinitionEmpty; d.className = "Node"; d.attributes = kJSClassAttributeNoAutomaticPrototype; d.finalize = [](JSObjectRef o) { if (auto* r = (WrapRec*)JSObjectGetPrivate(o)) { std::lock_guard k(gDeadMx); gDead.push_back(r); } }; gNodeClass = JSClassCreate(&d); }
+  JSGlobalContextRef c = p->js;
+  if (tLc == c) { tLc = nullptr; tLp = nullptr; }
+  { std::lock_guard lk(gPagesMx); for (auto it = gPages.begin(); it != gPages.end();) if (it->second == p && it->first != c) it = gPages.erase(it); else ++it; gPages[c] = p; }
+  { std::lock_guard lk(gClassMx); if (!gNodeClass) { JSClassDefinition d = kJSClassDefinitionEmpty; d.className = "Node"; d.attributes = kJSClassAttributeNoAutomaticPrototype; d.finalize = [](JSObjectRef o) { if (auto* r = (WrapRec*)JSObjectGetPrivate(o)) { std::lock_guard k(gDeadMx); gDead.push_back(r); } }; gNodeClass = JSClassCreate(&d); } }
   JSObjectRef N = JSObjectMake(c, nullptr, nullptr); auto put = [&](const char* k, JSValueRef v) { JSStringRef s = JSStringCreateWithUTF8CString(k); JSObjectSetProperty(c, N, s, v, 0, nullptr); JSStringRelease(s); };
 #define R(x) { JSStringRef s = JSStringCreateWithUTF8CString(#x); JSObjectSetProperty(c, N, s, JSObjectMakeFunctionWithCallback(c, s, f_##x), 0, nullptr); JSStringRelease(s); }
   R(type) R(name) R(local) R(svg) R(parent) R(first) R(last) R(next) R(prev) R(kids) R(firstEl) R(nextEl) R(prevEl) R(connected) R(text) R(setText) R(insert) R(remove) R(contains) R(clone) R(compare) R(query) R(byTag) R(matches) R(closest) R(attr) R(setAttr) R(delAttr) R(attrNames) R(html) R(setHtml) R(content) R(create) R(createText) R(createComment) R(createFragment) R(byId) R(document) R(root) R(body) R(head)
   R(styleGet) R(stylePrio) R(styleSet) R(styleNames) R(knownProp) R(computed) R(rect) R(rects) R(offsetParent) R(metrics) R(clientBox) R(contentBox) R(intersect) R(scroll) R(winScroll) R(intoView) R(win) R(media_) R(supports) R(fromPoint) R(caretFrom) R(innerText) R(rangeRects) R(rangeText) R(look) R(caretRect) R(setSelection) R(moveCaret)
-  R(value) R(setValue) R(sel) R(setSel) R(checked) R(setChecked) R(focus) R(focusable) R(active) R(editable) R(click) R(capture) R(fullscreen) R(image) R(setSheet) R(log) R(now) R(navAt) R(online) R(resolve) R(join) R(url) R(referrer) R(cookie) R(setCookie) R(ready) R(visible) R(windowFocus) R(current) R(write) R(navigate) R(submit) R(reload) R(go) R(pushState) R(historyLength) R(exec) R(observe) R(open) R(dialog) R(clip) R(notify) R(media) R(canvas) R(fontLoad) R(fontAdd) R(timer) R(clearTimer) R(task) R(wake) R(store)
+  R(value) R(setValue) R(sel) R(setSel) R(checked) R(setChecked) R(focus) R(focusable) R(active) R(editable) R(click) R(capture) R(fullscreen) R(image) R(setSheet) R(log) R(now) R(navAt) R(online) R(resolve) R(join) R(url) R(referrer) R(cookie) R(setCookie) R(ready) R(visible) R(windowFocus) R(current) R(write) R(navigate) R(submit) R(reload) R(fragment) R(manualScroll) R(go) R(pushState) R(historyLength) R(exec) R(observe) R(open) R(dialog) R(clip) R(notify) R(media) R(mse) R(canvas) R(fontLoad) R(fontAdd) R(timer) R(clearTimer) R(task) R(wake) R(store)
   R(utf8) R(fromUtf8) R(b64) R(random) R(digest) R(keyWrap) R(zip) R(hmac) R(pbkdf2) R(aes) R(blobUrl) R(revoke) R(fetch) R(abort) R(wsOpen) R(wsSend) R(wsClose) R(protos) R(hooks)
   platformInstall(p, N); put("ua", jsStr(c, kUserAgent)); put("cpus", NUM((double)NSProcessInfo.processInfo.activeProcessorCount)); Vals ls(c); for (NSString* l in NSLocale.preferredLanguages) if (ls.size() < 4) ls.push_back(jsStr(c, str(l))); if (ls.empty()) ls.push_back(jsStr(c, "en-US")); put("langs", arr(c, ls));
   JSValueRef ex = nullptr; JSStringRef s = JSStringCreateWithUTF8CString(builtin().c_str()), u = JSStringCreateWithUTF8CString("facet:prelude"); JSValueRef f = JSEvaluateScript(c, s, nullptr, u, 1, &ex); JSStringRelease(s); JSStringRelease(u);
   if (f && !ex) { JSValueRef a = N; JSObjectCallAsFunction(c, (JSObjectRef)f, nullptr, 1, &a, &ex); }
   if (ex) { JSStringRef k = JSStringCreateWithUTF8CString("stack"); p->log("error", "PRELUDE FAILED: " + toStr(c, ex) + "\n" + (JSValueIsObject(c, ex) ? toStr(c, JSObjectGetProperty(c, (JSObjectRef)ex, k, nullptr)) : "")); JSStringRelease(k); }
-  if (auto it = p->hooks.find("reject"); it != p->hooks.end()) JSGlobalContextSetUnhandledRejectionCallback(c, it->second, nullptr);
+  if (auto it = p->hooks.find("reject"); it != p->hooks.end()) {
+    using RejectFn = void (*)(JSGlobalContextRef, JSObjectRef, JSValueRef*);
+    static auto setReject = (RejectFn)dlsym(RTLD_DEFAULT, "JSGlobalContextSetUnhandledRejectionCallback");
+    if (setReject) setReject(c, it->second, nullptr);
+  }
 }
 }  // namespace facet

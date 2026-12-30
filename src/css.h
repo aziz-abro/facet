@@ -66,7 +66,14 @@ struct Sheet {
   bool ua = false;
 };
 
-struct MediaEnv { float w = 1280, h = 800; bool dark = false; float dpr = 2; bool still = false; };
+struct MediaEnv {
+  float w = 1280, h = 800;
+  bool dark = false;
+  float dpr = 2;
+  bool still = false;
+  int contrast = 0;  // -1 less, 0 no preference, 1 more, 2 custom
+  bool reducedTransparency = false;
+};
 bool evalMedia(sv q, const MediaEnv& env);
 bool evalSupports(sv q);
 std::vector<Selector> parseSelectorList(sv s, bool* ok = nullptr, bool relative = false);

@@ -1,0 +1,50 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Worker and transaction lifecycle</title>
+<script>
+window.results = {};
+const request = r => new Promise((resolve, reject) => {
+  r.onsuccess = () => resolve(r.result);
+  r.onerror = () => reject(r.error);
+});
+const complete = t => new Promise((resolve, reject) => {
+  t.oncomplete = resolve;
+  t.onabort = () => reject(t.error || new Error('aborted'));
+});
+(async () => {
+  try {
+    // A retry in the error handler must create a fresh shared worker.
+    let failures = 0;
+    await new Promise((resolve, reject) => {
+      const attempt = () => {
+        const w = new SharedWorker('missing-worker.js', { name: 'retry' });
+        w.onerror = () => { if (++failures === 2) resolve(); else attempt(); };
+      };
+      attempt();
+      setTimeout(() => reject(new Error('retry timed out')), 5000);
+    });
+    results.worker = failures === 2;
+    const db = await request((() => {
+      const r = indexedDB.open('lifecycle', 1);
+      r.onupgradeneeded = () => r.result.createObjectStore('s');
+      return r;
+    })());
+    const aborted = db.transaction('s', 'readwrite');
+    await new Promise((resolve, reject) => {
+      aborted.onabort = resolve;
+      aborted.objectStore('s').put('discarded', 'key').onsuccess = () => aborted.abort();
+      aborted.onerror = reject;
+    });
+    const t = db.transaction('s', 'readwrite');
+    const done = complete(t);
+    const s = t.objectStore('s');
+    const old = await request(s.get('key'));
+    await request(s.put('saved', 'key'));
+    await done;
+    const saved = await request(db.transaction('s').objectStore('s').get('key'));
+    results.transaction = old === undefined && saved === 'saved';
+    db.close();
+  } catch (e) { results.error = String(e); }
+  window.done = true;
+})();
+</script>

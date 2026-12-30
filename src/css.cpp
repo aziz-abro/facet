@@ -11,18 +11,16 @@ static const char* const names[] = {
 #undef X
     }; for (int i = 0; i < (int)std::size(names); i++) { Str s = names[i]; if (s.back() == '_') s.pop_back(); for (auto& c : s) if (c == '_') c = '-'; m[atomStr(intern(s))] = (P)((int)P::Custom + 1 + i); }
     for (auto& [a, b] : std::initializer_list<std::pair<const char*, P>>{
-      {"margin-inline-start", P::margin_left}, {"margin-inline-end", P::margin_right}, {"margin-block-start", P::margin_top}, {"margin-block-end", P::margin_bottom},
+      {"margin-block-start", P::margin_top}, {"margin-block-end", P::margin_bottom},
       {"margin-inline", P::margin_x}, {"margin-block", P::margin_y}, {"padding-inline", P::padding_x}, {"padding-block", P::padding_y},
-      {"padding-inline-start", P::padding_left}, {"padding-inline-end", P::padding_right}, {"padding-block-start", P::padding_top}, {"padding-block-end", P::padding_bottom},
-      {"inset-inline-start", P::left}, {"inset-inline-end", P::right}, {"inset-block-start", P::top}, {"inset-block-end", P::bottom},
+      {"padding-block-start", P::padding_top}, {"padding-block-end", P::padding_bottom},
+      {"inset-block-start", P::top}, {"inset-block-end", P::bottom},
       {"inset-inline", P::inset_x}, {"inset-block", P::inset_y}, {"inline-size", P::width}, {"block-size", P::height},
       {"min-inline-size", P::min_width}, {"max-inline-size", P::max_width}, {"min-block-size", P::min_height}, {"max-block-size", P::max_height},
-      {"border-inline-start", P::border_left}, {"border-inline-end", P::border_right}, {"border-block-start", P::border_top}, {"border-block-end", P::border_bottom},
-      {"border-inline-start-width", P::border_left_width}, {"border-inline-end-width", P::border_right_width},
-      {"border-inline-start-style", P::border_left_style}, {"border-inline-end-style", P::border_right_style},
-      {"border-inline-start-color", P::border_left_color}, {"border-inline-end-color", P::border_right_color},
-      {"border-start-start-radius", P::border_top_left_radius}, {"border-start-end-radius", P::border_top_right_radius},
-      {"border-end-start-radius", P::border_bottom_left_radius}, {"border-end-end-radius", P::border_bottom_right_radius},
+      {"border-block-start", P::border_top}, {"border-block-end", P::border_bottom},
+      {"border-block-start-width", P::border_top_width}, {"border-block-end-width", P::border_bottom_width},
+      {"border-block-start-style", P::border_top_style}, {"border-block-end-style", P::border_bottom_style},
+      {"border-block-start-color", P::border_top_color}, {"border-block-end-color", P::border_bottom_color},
       {"word-wrap", P::overflow_wrap}, {"grid-gap", P::gap}, {"grid-row-gap", P::row_gap}, {"grid-column-gap", P::column_gap}, {"mask", P::mask_image}})
       m[a] = b;
     return m;
@@ -372,13 +370,22 @@ static bool mediaLeaf(sv q, const MediaEnv& env) {
   if (name == "max-height") return env.h <= mediaLen(v);
   if (name == "width") return env.w == mediaLen(v);
   if (name == "orientation") return (v == "landscape") == (env.w >= env.h);
-  if (name == "prefers-color-scheme") return (v == "dark") == env.dark;
-  if (name == "prefers-reduced-motion") return v.empty() ? env.still : (v == "reduce") == env.still;
+  if (name == "prefers-color-scheme") { Str value = toLower(v); return c == sv::npos ? true : value == (env.dark ? "dark" : "light"); }
+  if (name == "prefers-reduced-motion" || name == "prefers-reduced-transparency") {
+    const bool reduce = name == "prefers-reduced-motion" ? env.still : env.reducedTransparency;
+    Str value = toLower(v);
+    return c == sv::npos ? reduce : value == (reduce ? "reduce" : "no-preference");
+  }
+  if (name == "prefers-contrast") {
+    if (c == sv::npos) return env.contrast != 0;
+    const char* value = env.contrast == -1 ? "less" : env.contrast == 1 ? "more" : env.contrast == 2 ? "custom" : "no-preference";
+    return toLower(v) == value;
+  }
   if (name == "hover" || name == "any-hover") return v.empty() || v == "hover";
   if (name == "pointer" || name == "any-pointer") return v.empty() || v == "fine";
   if (name == "-webkit-min-device-pixel-ratio" || name == "min-resolution") return env.dpr >= toFloat(v, 1);
   if (name == "display-mode") return v == "browser";
-  if (name == "forced-colors" || name == "prefers-contrast" || name == "inverted-colors") return v == "none" || v == "no-preference";
+  if (name == "forced-colors" || name == "inverted-colors") return c != sv::npos && toLower(v) == "none";
   if (name == "color" || name == "-webkit-transform-3d") return true;
   return false;
 }

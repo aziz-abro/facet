@@ -1,9 +1,11 @@
 #include "dom.h"
 #include <chrono>
 #include <deque>
+#include <shared_mutex>
 namespace facet {
 namespace {
 struct Table {
+  mutable std::shared_mutex mx;
   std::unordered_map<sv, Atom> map;
   std::deque<Str> strs;
   Table() { strs.emplace_back(); map.emplace(sv(strs[0]), 0); map.reserve(16384);
@@ -21,14 +23,19 @@ Table& table() { static Table* t = new Table; return *t; }
 }
 Atom intern(sv s) {
   auto& t = table();
-  auto it = t.map.find(s);
-  if (it != t.map.end()) return it->second;
+  { std::shared_lock lk(t.mx); if (auto it = t.map.find(s); it != t.map.end()) return it->second; }
+  std::unique_lock lk(t.mx);
+  if (auto it = t.map.find(s); it != t.map.end()) return it->second;
   Atom a = (Atom)t.strs.size();
   t.strs.emplace_back(s);
   t.map.emplace(sv(t.strs.back()), a);
   return a;
 }
-const Str& atomStr(Atom a) { return table().strs[a]; }
+const Str& atomStr(Atom a) {
+  auto& t = table();
+  std::shared_lock lk(t.mx);
+  return t.strs[a];
+}
 
 sv trim(sv s) {
   while (!s.empty() && isSpace(s.front())) s.remove_prefix(1);

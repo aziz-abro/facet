@@ -11,15 +11,16 @@ struct Request {
   NSData* body = nil;
   bool userNavigation = false;
 };
-struct Response { int status = 0; Str url, error, name; std::vector<std::pair<Str, Str>> headers; bool ok() const { return status >= 200 && status < 300; } Str header(sv name) const; };
+struct Response { int status = 0; Str url, error, name, referrer; std::vector<std::pair<Str, Str>> headers; bool ok() const { return status >= 200 && status < 300; } Str header(sv name) const; };
 struct NetClient {
   std::function<void(const Response&)> onResponse;
   std::function<void(NSData*)> onData;              // chunks, in order
   std::function<void(const Str& error)> onDone;     // empty = success
   std::function<bool(const Str& url)> onRedirect;   // false: do not go there
-  Str origin, mode; bool cookies = true; std::vector<Str> own;  // filled in by start(): what a redirect to another site needs to know
+  CFRunLoopRef loop = nullptr;                      // retained by Net::start
+  Str origin, mode, siteOrigin, referrer; bool cookies = true, sameOriginOnly = false, navigation = false, crossSite = false, crossOrigin = false; std::vector<Str> own;  // redirect cookie and header context
 };
-struct SocketClient { std::function<void(Str protocol)> onOpen; std::function<void(NSData*, bool text)> onMessage; std::function<void(int code, Str reason, bool clean)> onClose; };
+struct SocketClient { std::function<void(Str protocol)> onOpen; std::function<void(NSData*, bool text)> onMessage; std::function<void(int code, Str reason, bool clean)> onClose; CFRunLoopRef loop = nullptr; };
 class Net {
  public:
   explicit Net(bool ephemeral);
@@ -37,6 +38,7 @@ class Net {
   id impl_;
 };
 Str resolveUrl(sv base, sv rel);
+Str referrerFor(sv from, sv to);
 Str originOf(sv url);
 Str hostOf(sv url);
 bool sameSite(sv a, sv b);

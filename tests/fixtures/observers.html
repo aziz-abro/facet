@@ -1,0 +1,89 @@
+<!DOCTYPE html>
+<meta charset="utf-8">
+<title>Observer and request lifecycle checks</title>
+<style>
+  body { margin: 0 }
+  #root { position: relative; width: 200px; height: 100px; overflow: auto }
+  #target { position: absolute; left: 0; top: 90px; width: 100px; height: 100px }
+</style>
+<div id="root"><div id="target"></div></div>
+<script>
+const wait = ms => new Promise(r => setTimeout(r, ms));
+const root = document.getElementById('root'), target = document.getElementById('target');
+window.results = {};
+const test = async (name, f) => {
+  try { const v = await f(); results[name] = v === true ? 'ok' : 'FAIL ' + JSON.stringify(v); }
+  catch (e) { results[name] = 'FAIL ' + e; }
+};
+(async () => {
+  await test('threshold crossing', async () => {
+    const entries = [], io = new IntersectionObserver(es => entries.push(...es), { root, threshold: .5 });
+    io.observe(target);
+    await wait(150);
+    target.style.top = '40px';
+    await wait(150);
+    io.disconnect();
+    return entries.length === 2 && entries[0].intersectionRatio < .5 && entries[1].intersectionRatio >= .5 &&
+      entries[0] instanceof IntersectionObserverEntry || entries.map(e => e.intersectionRatio);
+  });
+  await test('percentage margin', async () => {
+    const entries = [], io = new IntersectionObserver(es => entries.push(...es), { root, rootMargin: '10% 0px' });
+    io.observe(target); await wait(150); io.disconnect();
+    return entries.length && entries[0].rootBounds.height === 140 || entries.map(e => e.rootBounds.height);
+  });
+  await test('observer options', () => {
+    let a = false, b = false, c = false;
+    try { new IntersectionObserver(() => {}, { threshold: 2 }); } catch (e) { a = e instanceof RangeError; }
+    try { new IntersectionObserver(() => {}, { rootMargin: 'bad' }); } catch (e) { b = e.name === 'SyntaxError'; }
+    try { new MutationObserver(() => {}).observe(target, {}); } catch (e) { c = e instanceof TypeError; }
+    return a && b && c;
+  });
+  await test('overlapping mutation registrations', async () => {
+    target.setAttribute('data-test', 'before');
+    const mo = new MutationObserver(() => {});
+    mo.observe(root, { attributes: true, subtree: true });
+    mo.observe(target, { attributeOldValue: true });
+    target.setAttribute('data-test', 'after');
+    const records = mo.takeRecords(); mo.disconnect();
+    return records.length === 1 && records[0].oldValue === 'before' && records[0] instanceof MutationRecord ||
+      records.map(x => x.oldValue);
+  });
+  await test('fetch releases abort listener', async () => {
+    const c = new AbortController(), s = c.signal, add = s.addEventListener.bind(s), remove = s.removeEventListener.bind(s);
+    let count = 0;
+    s.addEventListener = (...a) => { if (a[0] === 'abort') count++; return add(...a); };
+    s.removeEventListener = (...a) => { if (a[0] === 'abort') count--; return remove(...a); };
+    const response = await fetch('/stream', { signal: s });
+    await response.text();
+    return count === 0 || count;
+  });
+  await test('xhr reopen cancels old timeout', async () => {
+    const x = new XMLHttpRequest(), events = [];
+    x.ontimeout = () => events.push('timeout');
+    x.onload = () => events.push('load:' + x.responseText);
+    x.open('GET', '/stream');
+    x.timeout = 100;
+    x.send();
+    x.open('GET', '/say?body=next&type=text/plain');
+    x.timeout = 0;
+    x.send();
+    await wait(500);
+    return events.join(',') === 'load:next' || events;
+  });
+  await test('signal listener cleanup', () => {
+    const a = new AbortController(), b = new AbortController(), t = new EventTarget();
+    const s = a.signal, add = s.addEventListener.bind(s), remove = s.removeEventListener.bind(s);
+    let count = 0, calls = 0;
+    s.addEventListener = (...v) => { count++; return add(...v); };
+    s.removeEventListener = (...v) => { count--; return remove(...v); };
+    const f = () => calls++;
+    t.addEventListener('ping', f, { signal: s });
+    t.removeEventListener('ping', f);
+    const both = AbortSignal.any([s, b.signal]);
+    b.abort('stop');
+    t.dispatchEvent(new Event('ping'));
+    return count === 0 && calls === 0 && both.aborted && both.reason === 'stop' || [count, calls, both.reason];
+  });
+  window.done = true;
+})();
+</script>

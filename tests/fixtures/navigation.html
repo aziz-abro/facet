@@ -1,0 +1,11 @@
+<!doctype html>
+<meta charset=utf-8>
+<title>Navigation</title>
+<style>body { margin: 0 } section { height: 1000px }</style>
+<section><a href="#last%20post" id="jump">Jump to last post</a></section>
+<section id="last post">Last post</section>
+<script>
+  window.events = [];
+  window.onhashchange = e => events.push([e.type, e.oldURL, e.newURL, e instanceof HashChangeEvent]);
+  window.onpopstate = e => events.push([e.type, e.state]);
+</script>
